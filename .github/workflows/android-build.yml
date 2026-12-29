@@ -59,6 +59,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -85,16 +87,26 @@ jobs:
           OIS + gyro-EIS + Steady digital, 13 filter/LUT GPU, dioptimalkan untuk iQOO Z10.
 
           ## Instalasi
-          1. Unduh \`SteadyMotion-v1.0.0-release.apk\` di bawah.
+          1. Unduh 'SteadyMotion-v1.0.0-release.apk' di bawah.
           2. Buka file → izinkan instalasi dari sumber tidak dikenal → install.
 
-          Author: [justmuku](https://github.com/justmuku)."
-          if gh release view v1.0.0 >/dev/null 2>&1; then
-            gh release upload v1.0.0 out/SteadyMotion-v1.0.0-release.apk --clobber
+          Author: justmuku (https://github.com/justmuku)."
+          OUT=$(mktemp)
+          if gh release view v1.0.0 >"$OUT" 2>&1; then
+            echo "Release v1.0.0 exists; replacing asset."
+            if ! gh release upload v1.0.0 out/SteadyMotion-v1.0.0-release.apk --clobber >"$OUT" 2>&1; then
+              echo "::error::upload failed: $(tail -c 300 "$OUT" | tr '\n' ' ')"
+              exit 1
+            fi
           else
-            gh release create v1.0.0 out/SteadyMotion-v1.0.0-release.apk \
+            echo "Creating release v1.0.0."
+            if ! gh release create v1.0.0 out/SteadyMotion-v1.0.0-release.apk \
               --target main \
               --title "Steady Motion v1.0.0" \
               --latest \
-              --notes "$NOTES"
+              --notes "$NOTES" >"$OUT" 2>&1; then
+              echo "::error::create failed: $(tail -c 300 "$OUT" | tr '\n' ' ')"
+              exit 1
+            fi
           fi
+          gh release view v1.0.0 --json tagName,assets --jq '{tag: .tagName, assets: [.assets[].name]}'
