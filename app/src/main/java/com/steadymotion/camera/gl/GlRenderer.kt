@@ -101,7 +101,7 @@ class GlRenderer(
         glHandler.post {
             eglCore = EglCore()
             displaySurface = eglCore!!.createWindowSurface(surfaceHolder.surface)
-            eglCore!!.makeCurrent(displaySurface)
+            eglCore!!.makeCurrent(displaySurface!!)
 
             val vs = readRaw("vertex")
             pass1Program = GlUtil.createProgram(vs, readRaw("passthrough_fragment"))

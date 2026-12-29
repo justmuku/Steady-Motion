@@ -221,7 +221,7 @@ class CameraEngine(
     fun setZoomRatio(ratio: Float) {
         cameraHandler.post {
             val chars = characteristics ?: return@post
-            val max = chars.get(CameraCharacteristics.SCALER_MAX_DIGITAL_ZOOM) ?: 1f
+            val max = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
             zoomRatio = ratio.coerceIn(1f, max)
             applyRepeating()
         }
@@ -349,7 +349,7 @@ class CameraEngine(
         } else {
             val chars = characteristics ?: return
             val array = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-            val max = chars.get(CameraCharacteristics.SCALER_MAX_DIGITAL_ZOOM) ?: 1f
+            val max = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
             val cropW = (array.width() / zoomRatio).toInt()
             val cropH = (array.height() / zoomRatio).toInt()
             val left = array.left + (array.width() - cropW) / 2
