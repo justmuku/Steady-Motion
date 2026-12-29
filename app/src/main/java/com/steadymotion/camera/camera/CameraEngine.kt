@@ -95,6 +95,7 @@ class CameraEngine(
     private var imageReader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var recorder: VideoRecorder? = null
+    private var configureRetries = 0
 
     // Sizes.
     private lateinit var previewSizes: Array<Size>       // SurfaceTexture-capable
@@ -232,11 +233,17 @@ class CameraEngine(
     private fun configureMode() {
         val camera = device ?: return
         // The GL thread creates the camera SurfaceTexture asynchronously; wait
-        // for it so the first session always has a valid preview surface.
+        // for it (bounded) so the first session always has a valid surface.
         if (renderer.cameraSurfaceTexture() == null) {
+            if (++configureRetries > 100) { // ~5 s at 50 ms
+                configureRetries = 0
+                notifyError("Kamera tidak siap (GL belum aktif)")
+                return
+            }
             cameraHandler.postDelayed({ configureMode() }, 50)
             return
         }
+        configureRetries = 0
         val size = if (mode == Mode.PHOTO) {
             pickPhotoPreviewSize()
         } else {
@@ -593,7 +600,9 @@ class CameraEngine(
 
     /** Largest 4:3 stream that keeps preview rendering cheap (~1080p class). */
     private fun pickPhotoPreviewSize(): Size {
-        val candidates = previewSizes.filter { isAspect(it, 4f / 3f) && it.width <= 2560 }
+        // Cap at 1920 wide: pass 1 renders every preview frame, and a 4000px
+        // FBO needlessly stresses the GPU while capture still uses full res.
+        val candidates = previewSizes.filter { isAspect(it, 4f / 3f) && it.width <= 1920 }
         return candidates.maxByOrNull { it.width.toLong() * it.height } ?: previewSizes.maxByOrNull {
             it.width.toLong() * it.height
         } ?: Size(1920, 1440)

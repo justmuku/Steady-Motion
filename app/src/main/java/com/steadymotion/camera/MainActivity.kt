@@ -235,6 +235,12 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
         // through renderer.cameraSurfaceTexture() when building the session.
     }
 
+    override fun onGlInitFailed(message: String) {
+        runOnUiThread {
+            Toast.makeText(this, "Inisialisasi grafis gagal: $message", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         stopRecordingTimer()

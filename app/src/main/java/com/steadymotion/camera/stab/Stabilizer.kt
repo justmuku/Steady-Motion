@@ -87,6 +87,7 @@ class Stabilizer(
     private var output = floatArrayOf(0f, 0f, 0f, if (steadyEnabled) BASE_CROP else 1.0f)
 
     fun start(manager: SensorManager) {
+        stop() // never register twice across activity restarts
         sensorManager = manager
         manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
             manager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
