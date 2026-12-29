@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
@@ -56,6 +57,7 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
     private lateinit var shutterInner: View
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
+    private lateinit var focusRing: View
 
     // Settings.
     private var isVideoMode = false
@@ -159,6 +161,7 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
         shutterInner = findViewById(R.id.shutterInner)
         modePhoto = findViewById(R.id.modePhoto)
         modeVideo = findViewById(R.id.modeVideo)
+        focusRing = findViewById(R.id.focusRing)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -271,6 +274,23 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
     // --------------------------------------------------------------- controls
 
     private fun wireControls() {
+        // Tap-to-focus + pinch zoom share the preview surface.
+        val tapDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (isRecording) return true
+                    val w = previewView.width.coerceAtLeast(1)
+                    val h = previewView.height.coerceAtLeast(1)
+                    val nx = (e.x / w).coerceIn(0f, 1f)
+                    val ny = (e.y / h).coerceIn(0f, 1f)
+                    engine?.focusAt(nx, ny, renderer?.cropScale() ?: 1f)
+                    showFocusRing(e.x, e.y)
+                    return true
+                }
+            }
+        )
+
         // Pinch zoom.
         val scaleDetector = ScaleGestureDetector(
             this,
@@ -289,6 +309,7 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
             }
         )
         previewView.setOnTouchListener { _, event ->
+            tapDetector.onTouchEvent(event)
             scaleDetector.onTouchEvent(event)
             true
         }
@@ -394,6 +415,22 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
 
     private fun currentTextColorDefault(): Int =
         ContextCompat.getColor(this, android.R.color.white)
+
+    /** Animated ring at the tapped point (tap-to-focus feedback). */
+    private fun showFocusRing(x: Float, y: Float) {
+        focusRing.animate().cancel()
+        val half = focusRing.layoutParams.width / 2f
+        focusRing.translationX = x - half
+        focusRing.translationY = y - half
+        focusRing.alpha = 1f
+        focusRing.scaleX = 1.35f
+        focusRing.scaleY = 1.35f
+        focusRing.animate().scaleX(1f).scaleY(1f).setDuration(180)
+            .withEndAction {
+                focusRing.animate().alpha(0f).setStartDelay(550).setDuration(220).start()
+            }
+            .start()
+    }
 
     private fun setMode(video: Boolean) {
         if (isRecording) return

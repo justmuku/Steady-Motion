@@ -222,6 +222,9 @@ class GlRenderer(
 
     fun cameraSurfaceTexture(): SurfaceTexture? = surfaceTexture
 
+    /** Current Steady crop factor (for tap-to-focus coordinate mapping). */
+    fun cropScale(): Float = stabilizer.sample()[3]
+
     /**
      * Called by CameraEngine when the stream size is known (portrait-swaps for
      * 90/270 mounts). Runs entirely on the GL thread and invokes [onDone]
