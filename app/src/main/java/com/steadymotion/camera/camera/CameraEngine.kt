@@ -97,6 +97,9 @@ class CameraEngine(
     private var recorder: VideoRecorder? = null
     private var configureRetries = 0
 
+    // Tap-to-focus metering region (active-array coordinates), null = center.
+    private var afRect: android.hardware.camera2.params.MeteringRectangle? = null
+
     // Sizes.
     private lateinit var previewSizes: Array<Size>       // SurfaceTexture-capable
     private lateinit var photoSizes: Array<Size>         // YUV_420_888 4:3
@@ -117,6 +120,7 @@ class CameraEngine(
     fun open(lens: Lens) {
         cameraHandler.post {
             this.lens = lens
+            afRect = null // new lens: drop the old tap-focus point
             try {
                 closeQuiet()
                 val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -219,6 +223,78 @@ class CameraEngine(
         micEnabled = enabled
     }
 
+    /**
+     * Tap-to-focus: [nx, ny] are the tapped point in preview-view coordinates
+     * (0..1); [cropScale] is the current Steady crop applied by the renderer.
+     * Converts the point into active-array metering coordinates accounting
+     * for the stabilisation crop, front-camera mirroring and the sensor mount
+     * rotation, updates AF/AE regions and fires an AF trigger.
+     */
+    fun focusAt(nx: Float, ny: Float, cropScale: Float) {
+        cameraHandler.post {
+            val chars = characteristics ?: return@post
+            val array = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+
+            // 1) Undo the cover-fit + Steady crop: view point -> upright frame point.
+            val ux = ((nx - 0.5f) * uprightWidth / cropScale + uprightWidth / 2f)
+                .coerceIn(0f, uprightWidth.toFloat())
+            val uy = ((ny - 0.5f) * uprightHeight / cropScale + uprightHeight / 2f)
+                .coerceIn(0f, uprightHeight.toFloat())
+
+            // 2) Undo the preview mirror: the displayed x is flipped when we
+            // mirror the front camera ourselves.
+            val fx = if (mirror && lens == Lens.FRONT) uprightWidth - ux else ux
+            val fy = uy
+
+            // 3) Rotate upright coordinates into sensor coordinates.
+            val unx = fx / uprightWidth
+            val uny = fy / uprightHeight
+            val sx: Float
+            val sy: Float
+            when (sensorOrientation) {
+                90 -> { sx = uny; sy = 1f - unx }
+                270 -> { sx = 1f - uny; sy = unx }
+                180 -> { sx = 1f - unx; sy = 1f - uny }
+                else -> { sx = unx; sy = uny }
+            }
+
+            // 4) Active-array metering rectangle (~10% of the array), clamped.
+            val cw = array.width()
+            val ch = array.height()
+            val half = (minOf(cw, ch) * 0.05f).toInt().coerceAtLeast(16)
+            val cx = (sx * cw).toInt().coerceIn(half, cw - half - 1)
+            val cy = (sy * ch).toInt().coerceIn(half, ch - half - 1)
+            val rect = android.hardware.camera2.params.MeteringRectangle(
+                cx - half, cy - half, half * 2, half * 2,
+                android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX - 1
+            )
+            afRect = rect
+            applyRepeating()
+
+            // 5) Fire a one-shot AF trigger so the HAL re-focuses immediately.
+            try {
+                val camera = device ?: return@post
+                val trigger = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                trigger.addTarget(previewSurfaceOrThrow())
+                trigger.set(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
+                trigger.set(
+                    CaptureRequest.CONTROL_AF_TRIGGER,
+                    CameraMetadata.CONTROL_AF_TRIGGER_START
+                )
+                trigger.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                trigger.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+                session?.capture(trigger.build(), null, cameraHandler)
+                // Trigger is consumed by the single capture; the repeating
+                // request (IDLE) then completes the focus cycle.
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "AF trigger failed", e)
+            }
+        }
+    }
+
     fun setZoomRatio(ratio: Float) {
         cameraHandler.post {
             val chars = characteristics ?: return@post
@@ -260,7 +336,11 @@ class CameraEngine(
         }
     }
 
-    private fun createSession(outputs: List<Surface>) {
+    private fun createSession(
+        outputs: List<Surface>,
+        onConfigured: (() -> Unit)? = null,
+        onConfigFailed: (() -> Unit)? = null
+    ) {
         val camera = device ?: return
         session?.close()
         session = null
@@ -272,10 +352,14 @@ class CameraEngine(
                         if (device !== camera) return
                         session = s
                         applyRepeating()
+                        // Callers that must not proceed before the session is
+                        // live (e.g. video recording) hook in here.
+                        onConfigured?.invoke()
                     }
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {
                         notifyError("Gagal menyiapkan kamera")
+                        onConfigFailed?.invoke()
                     }
                 },
                 cameraHandler
@@ -283,6 +367,7 @@ class CameraEngine(
         } catch (e: Exception) {
             android.util.Log.e(TAG, "createCaptureSession failed", e)
             notifyError("Gagal menyiapkan kamera")
+            onConfigFailed?.invoke()
         }
     }
 
@@ -310,6 +395,12 @@ class CameraEngine(
                 CaptureRequest.CONTROL_AE_MODE,
                 CameraMetadata.CONTROL_AE_MODE_ON
             )
+
+            // Tap-to-focus metering regions (active-array coordinates).
+            afRect?.let { rect ->
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+            }
 
             // FPS.
             val fps = if (recording) quality.fps else 30
@@ -492,48 +583,64 @@ class CameraEngine(
                 add(inputSurface)
             }
             // Resize the shared SurfaceTexture first, then rebuild the session
-            // with the encoder surface, then start the pipeline feed.
+            // with the encoder surface. The encoder is started ONLY after the
+            // session reports onConfigured (with the repeating request already
+            // running), so the encoder can never starve on frames.
             renderer.setStreamSize(sensorOrientation, stream.width, stream.height) {
                 cameraHandler.post {
-                    createSession(outputs)
-                    renderer.attachEncoder(inputSurface) { ok ->
-                        cameraHandler.post {
-                            if (!ok) {
-                                // Encoder surface unusable: abort cleanly
-                                // instead of hanging with a dead recording.
-                                recording = false
-                                recorder = null
-                                recordingSurfaceRef = null
-                                Thread { rec.cancel() }.start()
-                                notifyError("Perekaman tidak dapat dimulai")
-                                mainHandler.post { listener?.onRecordFinished(false) }
-                                configureMode()
-                                return@post
-                            }
-                            rec.start(object : VideoRecorder.Listener {
-                                override fun onRecordStarted() {
-                                    mainHandler.post { listener?.onRecordStarted() }
-                                }
-
-                                override fun onRecordFinished(success: Boolean) {
-                                    val published = ImageSaver.publishVideo(
-                                        context.applicationContext, path
-                                    )
-                                    val uri = if (success) Uri.parse(published ?: path) else null
-                                    mainHandler.post {
-                                        listener?.onRecordFinished(success && uri != null)
-                                    }
-                                    // Restore the photo-mode session.
-                                    cameraHandler.post {
+                    createSession(
+                        outputs,
+                        onConfigured = {
+                            renderer.attachEncoder(inputSurface) { ok ->
+                                cameraHandler.post {
+                                    if (!ok) {
+                                        // Encoder surface unusable: abort cleanly
+                                        // instead of hanging with a dead recording.
                                         recording = false
                                         recorder = null
                                         recordingSurfaceRef = null
+                                        Thread { rec.cancel() }.start()
+                                        notifyError("Perekaman tidak dapat dimulai")
+                                        mainHandler.post { listener?.onRecordFinished(false) }
                                         configureMode()
+                                        return@post
                                     }
+                                    rec.start(object : VideoRecorder.Listener {
+                                        override fun onRecordStarted() {
+                                            mainHandler.post { listener?.onRecordStarted() }
+                                        }
+
+                                        override fun onRecordFinished(success: Boolean) {
+                                            val published = ImageSaver.publishVideo(
+                                                context.applicationContext, path
+                                            )
+                                            val uri = if (success) Uri.parse(published ?: path) else null
+                                            mainHandler.post {
+                                                listener?.onRecordFinished(success && uri != null)
+                                            }
+                                            // Restore the photo-mode session.
+                                            cameraHandler.post {
+                                                recording = false
+                                                recorder = null
+                                                recordingSurfaceRef = null
+                                                configureMode()
+                                            }
+                                        }
+                                    })
                                 }
-                            })
+                            }
+                        },
+                        onConfigFailed = {
+                            // Session never came up: abort the prepared
+                            // recorder and restore the UI.
+                            recording = false
+                            recorder = null
+                            recordingSurfaceRef = null
+                            Thread { rec.cancel() }.start()
+                            mainHandler.post { listener?.onRecordFinished(false) }
+                            configureMode()
                         }
-                    }
+                    )
                 }
             }
         }

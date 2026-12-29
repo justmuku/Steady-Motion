@@ -33,6 +33,15 @@
         android:textSize="96sp"
         android:textStyle="bold" />
 
+    <!-- Tap-to-focus indicator -->
+    <View
+        android:id="@+id/focusRing"
+        android:layout_width="56dp"
+        android:layout_height="56dp"
+        android:alpha="0"
+        android:background="@drawable/focus_ring"
+        android:contentDescription="Titik fokus" />
+
     <!-- Top bar -->
     <LinearLayout
         android:id="@+id/topBar"
