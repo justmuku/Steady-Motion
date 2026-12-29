@@ -101,45 +101,112 @@ class GlRenderer(
     // ---------------------------------------------------------------- start
 
     fun start() {
+        glHandler.post { initDisplaySurface(0) }
+    }
+
+    /** The display surface was (re)created: attach or re-attach rendering. */
+    fun onSurfaceCreated() {
         glHandler.post {
-            try {
-                eglCore = EglCore()
-                displaySurface = eglCore!!.createWindowSurface(surfaceHolder.surface)
-                eglCore!!.makeCurrent(displaySurface!!)
+            if (eglCore == null) initDisplaySurface(0) else recreateDisplaySurface(0)
+        }
+    }
 
-                val vs = readRaw("vertex")
-                pass1Program = GlUtil.createProgram(vs, readRaw("passthrough_fragment"))
-                pass2Program = GlUtil.createProgram(vs, readRaw("lut_fragment"))
-                quad = GlQuad()
+    /**
+     * The display surface was destroyed (screen off / surface recreated by the
+     * system). Drop only the window surface; the GL context, programs and the
+     * camera SurfaceTexture survive so rendering resumes on the next surface.
+     */
+    fun onSurfaceDestroyed() {
+        glHandler.post {
+            displaySurface?.let { eglCore?.releaseSurface(it) }
+            displaySurface = null
+        }
+    }
 
-                oesTexture = GlUtil.createOesTexture()
-                surfaceTexture = SurfaceTexture(oesTexture).apply {
-                    setOnFrameAvailableListener(this@GlRenderer, glHandler)
-                }
+    private fun retryOrFail(attempt: Int, message: String, retry: () -> Unit) {
+        if (attempt + 1 < SURFACE_ATTEMPTS) {
+            // The framework can hand us a briefly-invalid surface during app
+            // start ("Make sure the SurfaceView ... has a valid Surface").
+            // Wait and retry instead of failing the whole session.
+            glHandler.postDelayed(retry, 150)
+        } else {
+            listener?.onGlInitFailed(message)
+        }
+    }
 
-                GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-                GLES20.glDisable(GLES20.GL_CULL_FACE)
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
+    private fun initDisplaySurface(attempt: Int) {
+        if (eglCore != null) return
+        val surface = surfaceHolder.surface
+        if (surface == null || !surface.isValid) {
+            retryOrFail(attempt, "Surface preview belum siap") { initDisplaySurface(attempt + 1) }
+            return
+        }
+        try {
+            eglCore = EglCore()
+            displaySurface = eglCore!!.createWindowSurface(surface)
+            eglCore!!.makeCurrent(displaySurface!!)
 
-                listener?.onCameraTextureReady(surfaceTexture!!)
-            } catch (e: Exception) {
-                // Never let the GL thread die the whole process; release what
-                // was built so a later restart can start clean.
-                android.util.Log.e(TAG, "GL init failed", e)
-                try {
-                    surfaceTexture?.release()
-                } catch (_: Exception) {
-                }
-                surfaceTexture = null
-                GlUtil.deleteTexture(oesTexture)
-                oesTexture = 0
-                displaySurface?.let { eglCore?.releaseSurface(it) }
-                displaySurface = null
-                eglCore?.release()
-                eglCore = null
-                listener?.onGlInitFailed(e.message ?: e.javaClass.simpleName)
+            val vs = readRaw("vertex")
+            pass1Program = GlUtil.createProgram(vs, readRaw("passthrough_fragment"))
+            pass2Program = GlUtil.createProgram(vs, readRaw("lut_fragment"))
+            quad = GlQuad()
+
+            oesTexture = GlUtil.createOesTexture()
+            surfaceTexture = SurfaceTexture(oesTexture).apply {
+                setOnFrameAvailableListener(this@GlRenderer, glHandler)
+            }
+
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+
+            listener?.onCameraTextureReady(surfaceTexture!!)
+        } catch (e: Exception) {
+            // Never let the GL thread die the whole process; release what was
+            // built so the next attempt starts clean.
+            android.util.Log.e(TAG, "GL init failed", e)
+            cleanupGl()
+            retryOrFail(attempt, e.message ?: e.javaClass.simpleName) {
+                initDisplaySurface(attempt + 1)
             }
         }
+    }
+
+    private fun recreateDisplaySurface(attempt: Int) {
+        val core = eglCore ?: return
+        if (displaySurface != null) return
+        val surface = surfaceHolder.surface
+        if (surface == null || !surface.isValid) {
+            if (attempt + 1 < SURFACE_ATTEMPTS) {
+                glHandler.postDelayed({ recreateDisplaySurface(attempt + 1) }, 150)
+            }
+            return
+        }
+        try {
+            displaySurface = core.createWindowSurface(surface)
+            core.makeCurrent(displaySurface!!)
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "display surface re-attach failed", e)
+            displaySurface?.let { core.releaseSurface(it) }
+            displaySurface = null
+            if (attempt + 1 < SURFACE_ATTEMPTS) {
+                glHandler.postDelayed({ recreateDisplaySurface(attempt + 1) }, 150)
+            }
+        }
+    }
+
+    private fun cleanupGl() {
+        try {
+            surfaceTexture?.release()
+        } catch (_: Exception) {
+        }
+        surfaceTexture = null
+        GlUtil.deleteTexture(oesTexture)
+        oesTexture = 0
+        displaySurface?.let { eglCore?.releaseSurface(it) }
+        displaySurface = null
+        eglCore?.release()
+        eglCore = null
     }
 
     private fun readRaw(name: String): String = when (name) {
@@ -210,6 +277,13 @@ class GlRenderer(
         st.getTransformMatrix(stMatrix)
         val stab = stabilizer.sample()
 
+        // Some OEM HALs (e.g. vivo/OriginOS front camera) already mirror the
+        // feed inside the SurfaceTexture transform matrix. Detect it via the
+        // determinant sign so we do not apply a second, cancelling flip.
+        val stDet = stMatrix[0] * stMatrix[5] - stMatrix[1] * stMatrix[4]
+        val deviceMirrors = stDet < 0f
+        val previewFlip = if (mirror && !deviceMirrors) -1f else 1f
+
         val fboW = uprightWidth
         val fboH = uprightHeight
         fboA.bind(fboW, fboH)
@@ -218,8 +292,7 @@ class GlRenderer(
         // MVP = translate(-pan) * scale(crop) * rotate(roll).
         Matrix.setIdentityM(mvpMatrix, 0)
         Matrix.translateM(mvpMatrix, 0, -stab[1], -stab[2], 0f)
-        val mx = if (mirror) -1f else 1f
-        Matrix.scaleM(mvpMatrix, 0, mx * stab[3], stab[3], 1f)
+        Matrix.scaleM(mvpMatrix, 0, previewFlip * stab[3], stab[3], 1f)
         Matrix.rotateM(mvpMatrix, 0, stab[0], 0f, 0f, 1f)
         q.draw(pass1Program, mvpMatrix, stMatrix)
         fboA.unbind()
@@ -268,8 +341,9 @@ class GlRenderer(
                 (encW.toFloat() / encH) * (fboH.toFloat() / fboW)
             )
             Matrix.setIdentityM(mvpMatrix, 0)
-            // Undo the preview mirroring so saved videos look un-mirrored.
-            val emx = if (mirror) -1f else 1f
+            // Saved videos must be un-mirrored: undo whatever the preview shows
+            // (device HAL mirror and/or our preview flip cancel each other).
+            val emx = if (mirror) -previewFlip else 1f
             Matrix.scaleM(mvpMatrix, 0, emx * esx, esy, 1f)
             GLES20.glUseProgram(pass2Program)
             applyPass2Uniforms(fboA.textureId)
@@ -294,7 +368,9 @@ class GlRenderer(
         }
         GLES20.glUniform1i(GLES20.glGetUniformLocation(pass2Program, "sLut"), 1)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uLutEnabled"), if (lutEnabled) 1f else 0f)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uLutIntensity"), 1f)
+        // Slightly below full strength: the bundled looks are punchy and can
+        // clip highlights at 100%.
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uLutIntensity"), 0.9f)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uIso"), isoGain)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uGamma"), gamma)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uContrast"), contrast)
@@ -346,16 +422,22 @@ class GlRenderer(
     // --------------------------------------------------------------- video
 
     /** Starts feeding frames into [surface] (a MediaCodec input surface). */
-    fun attachEncoder(surface: Surface) {
+    /**
+     * Starts feeding frames into [surface] (a MediaCodec input surface).
+     * [onReady] reports false if the EGL encoder surface could not be created,
+     * so the caller can abort the recording cleanly instead of hanging.
+     */
+    fun attachEncoder(surface: Surface, onReady: (Boolean) -> Unit = {}) {
         glHandler.post {
-            val core = eglCore ?: return@post
+            val core = eglCore
             encoderSurface = try {
-                core.createWindowSurface(surface)
+                core?.createWindowSurface(surface)
             } catch (e: Exception) {
                 android.util.Log.e(TAG, "encoder EGL surface failed", e)
-                return@post
+                null
             }
-            feedingEncoder = true
+            feedingEncoder = core != null && encoderSurface != null
+            onReady(feedingEncoder)
         }
     }
 
@@ -460,5 +542,6 @@ class GlRenderer(
 
     companion object {
         private const val TAG = "GlRenderer"
+        private const val SURFACE_ATTEMPTS = 40 // ~6 s of retries at 150 ms
     }
 }

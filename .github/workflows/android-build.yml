@@ -100,8 +100,9 @@ jobs:
           ## Instalasi
           1. Unduh 'SteadyMotion-v$VERSION-release.apk' di bawah.
           2. Buka file → izinkan instalasi dari sumber tidak dikenal → install.
-          3. Versi 1.0.1 memperbaiki: crash saat aplikasi dibuka, preview hitam
-             (shader #extension), skala preview, dan tata letak UI.
+          3. Rilis 1.0.2 memperbaiki: preview mati saat surface grafis tidak valid
+             (auto-retry), perekaman hang (watchdog encoder/muxer/audio), mirror
+             kamera depan di OriginOS, dan intensitas efek (LUT 90%).
 
           Author: justmuku (https://github.com/justmuku)."
           OUT=$(mktemp)

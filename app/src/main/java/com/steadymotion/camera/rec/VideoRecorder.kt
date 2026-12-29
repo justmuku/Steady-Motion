@@ -58,29 +58,55 @@ class VideoRecorder(
 
     /** Creates the codec and its input surface. Call on any thread. */
     fun prepare(): Surface {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-            )
-            setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_CAPTURE_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(
-                MediaFormat.KEY_BITRATE_MODE,
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-            )
-        }
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = codec.createInputSurface()
-        codec.start()
+        var codec: MediaCodec? = null
+        var surface: Surface? = null
+        var mux: MediaMuxer? = null
+        try {
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_CAPTURE_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                )
+            }
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            surface = codec.createInputSurface()
+            codec.start()
+            mux = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        videoCodec = codec
-        inputSurface = surface
-        muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        return surface
+            videoCodec = codec
+            inputSurface = surface
+            muxer = mux
+            return surface
+        } catch (e: Exception) {
+            // Release everything so a failed prepare never leaks codecs.
+            try {
+                codec?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                codec?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                surface?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                mux?.release()
+            } catch (_: Exception) {
+            }
+            File(outputPath).delete()
+            throw e
+        }
     }
 
     /** Starts the drain thread and audio capture. */
@@ -103,6 +129,46 @@ class VideoRecorder(
         } catch (_: IllegalStateException) {
         }
         drainThread.join(8000)
+    }
+
+    /**
+     * Abort a recording whose encoder surface could not be wired up. Only
+     * valid before [start] (the drain thread is not running yet): cleans up
+     * codecs, muxer and the partial file without blocking the caller.
+     */
+    fun cancel() {
+        if (started) return // use stop() once the drain thread runs
+        stopping = true
+        Thread {
+            try {
+                videoCodec?.signalEndOfInputStream()
+            } catch (_: Exception) {
+            }
+            try {
+                videoCodec?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                videoCodec?.release()
+            } catch (_: Exception) {
+            }
+            videoCodec = null
+            try {
+                inputSurface?.release()
+            } catch (_: Exception) {
+            }
+            inputSurface = null
+            try {
+                if (muxerStarted) muxer?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                muxer?.release()
+            } catch (_: Exception) {
+            }
+            muxer = null
+            File(outputPath).delete()
+        }.start()
     }
 
     // ------------------------------------------------------------ muxer plumbing
@@ -181,10 +247,17 @@ class VideoRecorder(
         val mux = muxer ?: return
         val bufferInfo = MediaCodec.BufferInfo()
         var sawOutputEos = false
+        val startNs = System.nanoTime()
 
         // Surface-input encoders produce output only; EOS arrives via
         // signalEndOfInputStream() from stop().
         while (!sawOutputEos) {
+            // Watchdog: if the muxer cannot start (encoder produced no format,
+            // or the session never fed frames), fail the recording instead of
+            // hanging forever with a useless file.
+            if (!muxerStarted && System.nanoTime() - startNs > MUXER_TIMEOUT_NS) {
+                throw IllegalStateException("muxer did not start within 5 s")
+            }
             val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
             when {
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> onVideoFormat(codec.outputFormat)
@@ -335,6 +408,7 @@ class VideoRecorder(
             val chunk = ShortArray(4096)
             var eosQueued = false
             var eosDone = false
+            var emptyReads = 0
 
             while (!eosDone) {
                 if (!eosQueued) {
@@ -351,10 +425,16 @@ class VideoRecorder(
                         } else {
                             val n = record.read(chunk, 0, chunk.size)
                             if (n > 0) {
+                                emptyReads = 0
                                 buf.put(toBytes(chunk, n))
                                 codec.queueInputBuffer(
                                     inIndex, 0, n * 2, System.nanoTime() / 1000, 0
                                 )
+                            } else if (++emptyReads > 150) {
+                                // Mic silent or grabbed by another app (~3 s):
+                                // give up audio so the muxer can go video-only.
+                                audioUnavailable()
+                                return
                             }
                         }
                     }
@@ -404,5 +484,6 @@ class VideoRecorder(
 
     companion object {
         private const val TAG = "VideoRecorder"
+        private const val MUXER_TIMEOUT_NS = 5_000_000_000L // 5 s
     }
 }
