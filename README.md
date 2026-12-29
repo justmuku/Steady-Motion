@@ -94,11 +94,13 @@ DOMAIN pada parser .cube. Lihat berkas [NOTICE](NOTICE).
 Roadmap overhaul bertahap mengadopsi ide/teknik dari PhotonCamera:
 1. ~~Metadata warna video eksplisit~~ ✅ v1.1.0
 2. ~~Import LUT .cube milik pengguna~~ ✅ v1.1.0
-3. Import LUT `.png` (grid half/full) dan `.xmp` profile
-4. Panel penyesuaian warna pro (exposure/contrast/highlights/shadows/temperature)
-5. Burst mode + multi-frame denoise
-6. Native EIS (mesin `mgc_eis_reconstruction` PhotonCamera) sebagai pengganti
+3. ✅ **v1.1.1** Pengaturan (intensitas filter & kualitas JPEG) + foto WYSIWYG
+   (profil ISP still dipin FAST + intent PREVIEW) + basis PTS video nol
+4. Import LUT `.png` (grid half/full) dan `.xmp` profile
+5. Panel penyesuaian warna pro (exposure/contrast/highlights/shadows/temperature)
+6. Burst mode + multi-frame denoise
+7. Native EIS (mesin `mgc_eis_reconstruction` PhotonCamera) sebagai pengganti
    filter komplementer digital — butuh build NDK & integrasi YUV frame feed
-7. Motion Photo (multi-vendor) & Phantom mode
+8. Motion Photo (multi-vendor) & Phantom mode
 
 

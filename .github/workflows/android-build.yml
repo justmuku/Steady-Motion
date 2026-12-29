@@ -100,7 +100,10 @@ jobs:
           ## Instalasi
           1. Unduh 'SteadyMotion-v$VERSION-release.apk' di bawah.
           2. Buka file → izinkan instalasi dari sumber tidak dikenal → install.
-          3. Rilis 1.1.0 menambah **import LUT .cube pribadi** (tersimpan permanen) dan metadata warna video eksplisit BT.709. Rilis 1.0.5 memperbaiki durasi video yang membengkak (timeline video/audio
+          3. Rilis 1.1.1 memperbaiki durasi video (basis PTS video kini nol, selaras
+             audio) dan foto lebih gelap dari preview (profil ISP still dipin FAST
+             + intent PREVIEW), serta menambah panel Pengaturan (intensitas filter,
+             kualitas JPEG). Rilis 1.1.0 menambah **import LUT .cube pribadi** (tersimpan permanen) dan metadata warna video eksplisit BT.709. Rilis 1.0.5 memperbaiki durasi video yang membengkak (timeline video/audio
              kini deterministik dari nol) dan foto yang lebih gelap (jalur ISP
              still capture disamakan dengan preview). Rilis 1.0.4 memperbaiki perekaman video gagal (konflik dua produser
              pada surface encoder — GL kini satu-satunya penulis). Rilis 1.0.3 menambah tap-to-focus (AF/AE region + trigger) dan menghilangkan race
