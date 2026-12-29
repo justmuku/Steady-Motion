@@ -1,0 +1,20 @@
+# Gradle
+.gradle/
+build/
+app/build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+captures/
+.DS_Store
+
+# Keystores — never commit signing material
+*.jks
+*.keystore
+!debug.keystore
+
+# Generated
+generated/
+*.hprof

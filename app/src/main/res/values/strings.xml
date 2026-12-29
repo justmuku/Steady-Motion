@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Steady Motion</string>
+    <string name="grant_camera_permission">Izin kamera diperlukan untuk memulai.</string>
+    <string name="grant_audio_permission">Izin mikrofon diperlukan untuk merekam video dengan suara.</string>
+    <string name="grant_storage_permission">Izin penyimpanan diperlukan untuk menyimpan hasil foto/video.</string>
+    <string name="toast_photo_saved">Foto tersimpan</string>
+    <string name="toast_video_saved">Video tersimpan</string>
+    <string name="toast_capture_failed">Gagal mengambil foto</string>
+    <string name="toast_lut_error">Gagal memuat LUT</string>
+    <string name="toast_all_saved_toast">Tersimpan</string>
+    <string name="msg_recording">Merekam…</string>
+    <string name="msg_switching_camera">Mengganti kamera…</string>
+    <string name="toast_video_failed">Rekaman gagal</string>
+    <string name="toast_busy">Sedang sibuk, coba lagi sebentar</string>
+    <string name="mode_photo">FOTO</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="steady_on">STEADY AKTIF</string>
+    <string name="steady_off">STEADY MATI</string>
+</resources>
