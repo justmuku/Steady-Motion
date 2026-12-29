@@ -80,3 +80,8 @@ tools/gen_luts.py                # generator LUT (Python murni)
 - `CAMERA` — wajib.
 - `RECORD_AUDIO` — opsional; tanpa izin, video direkam tanpa suara.
 - Penyimpanan memakai MediaStore (API 29+); tidak perlu izin di Android 10+.
+
+## Kontributor
+
+- **[justmuku](https://github.com/justmuku)** — pemilik proyek, ide & dokumentasi (author seluruh commit di repo ini).
+
