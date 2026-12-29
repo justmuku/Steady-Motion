@@ -22,6 +22,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -68,6 +71,15 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
     private var gridOn = false
     private var activeLookId = "original"
     private val packedLuts = HashMap<String, LutProcessor.PackedLut>()
+
+    // User-imported LUT registry (persisted in SharedPreferences as JSON).
+    private val lutPrefs by lazy {
+        getSharedPreferences("lut_registry", MODE_PRIVATE)
+    }
+    private val lutImportLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importLutFromUri(uri)
+        }
 
     // One-shot surface callback so GL init waits for a real Surface.
     private val surfaceReadyCallback = object : SurfaceHolder.Callback {
@@ -126,6 +138,7 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
         // building the strip first crashed with UninitializedPropertyAccessException.
         stabilizer = Stabilizer(90, steadyEnabled = true)
         lutProcessor = LutProcessor(this)
+        restoreUserLuts()
 
         buildFilterStrip()
 
@@ -551,6 +564,159 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
             lp.marginEnd = (10 * density).toInt()
             filterStrip.addView(chip, lp)
         }
+
+        // Import chip: pick a .cube file and add it as a persistent look.
+        val importChip = TextView(this).apply {
+            text = "+"
+            setTextColor(ContextCompat.getColor(context, R.color.accent_orange))
+            textSize = 15f
+            gravity = Gravity.CENTER
+            minWidth = (44 * density).toInt()
+            setPadding(
+                (14 * density).toInt(), (8 * density).toInt(),
+                (14 * density).toInt(), (8 * density).toInt()
+            )
+            background = ContextCompat.getDrawable(context, R.drawable.chip_bg)
+            setOnClickListener { lutImportLauncher.launch(arrayOf("*/*")) }
+        }
+        val ilp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        ilp.marginEnd = (10 * density).toInt()
+        filterStrip.addView(importChip, ilp)
+
+        // Re-select the previously active look if it still exists.
+        if (activeLookId != "original" && lutProcessor.findLook(activeLookId) != null) {
+            highlightChip(activeLookId)
+        }
+    }
+
+    private fun highlightChip(id: String) {
+        // Chips are laid out in lutProcessor.looks order followed by user looks.
+        val ids = lutProcessor.looks.map { it.id } + lutProcessor.userLooks.map { it.id }
+        val index = ids.indexOf(id)
+        if (index < 0 || index >= filterStrip.childCount) return
+        for (i in 0 until filterStrip.childCount - 1) { // last child is the "+" chip
+            val child = filterStrip.getChildAt(i)
+            child.background = ContextCompat.getDrawable(
+                this,
+                if (i == index) R.drawable.chip_bg_selected else R.drawable.chip_bg
+            )
+        }
+    }
+
+    // ------------------------------------------------------------ LUT import
+
+    private fun importLutFromUri(uri: android.net.Uri) {
+        Thread {
+            try {
+                val name = queryDisplayName(uri) ?: "LUT"
+                val safeName = name.replace(Regex("[^A-Za-z0-9 _-]"), "").trim()
+                    .ifEmpty { "LUT" }
+                val dir = File(filesDir, "luts").apply { mkdirs() }
+                var id = "user_" + safeName.lowercase().replace(' ', '_')
+                var label = safeName
+                // De-duplicate id/label with numeric suffixes.
+                var n = 2
+                while (lutProcessor.findLook(id) != null) {
+                    id = "user_${safeName.lowercase().replace(' ', '_')}_$n"
+                    label = "$safeName $n"
+                    n++
+                }
+                val file = File(dir, "$id.cube")
+                contentResolver.openInputStream(uri)?.use { input ->
+                    file.outputStream().use { output -> input.copyTo(output) }
+                } ?: throw IllegalStateException("Cannot open $uri")
+
+                val look = com.steadymotion.camera.gl.LutProcessor.Look(id, label, "", file)
+                lutProcessor.pack(look) // validate before registering
+                lutProcessor.registerUserLook(look)
+                persistUserLuts()
+                packedLuts[id]?.let { renderer?.setLut(it) }
+                runOnUiThread {
+                    addUserLookChip(look)
+                    selectLook(id)
+                    Toast.makeText(this, "LUT '$label' ditambahkan", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("MainActivity", "LUT import failed", e)
+                runOnUiThread {
+                    Toast.makeText(this, getString(R.string.toast_lut_error), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun queryDisplayName(uri: android.net.Uri): String? {
+        return try {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+            } ?: uri.lastPathSegment
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun addUserLookChip(look: LutProcessor.Look) {
+        val density = resources.displayMetrics.density
+        val chip = TextView(this).apply {
+            text = look.label
+            setTextColor(ContextCompat.getColor(context, android.R.color.white))
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(
+                (20 * density).toInt(), (8 * density).toInt(),
+                (20 * density).toInt(), (8 * density).toInt()
+            )
+            background = ContextCompat.getDrawable(context, R.drawable.chip_bg)
+            setOnClickListener {
+                selectLook(look.id)
+                highlightChip(look.id)
+            }
+        }
+        val lp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        lp.marginEnd = (10 * density).toInt()
+        // Insert before the trailing "+" chip.
+        filterStrip.addView(chip, (filterStrip.childCount - 1).coerceAtLeast(0), lp)
+    }
+
+    private fun restoreUserLuts() {
+        val json = lutPrefs.getString("looks", null) ?: return
+        try {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val file = File(obj.getString("file"))
+                if (!file.exists()) continue
+                val look = LutProcessor.Look(obj.getString("id"), obj.getString("label"), "", file)
+                lutProcessor.registerUserLook(look)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("MainActivity", "LUT registry restore failed", e)
+        }
+    }
+
+    private fun persistUserLuts() {
+        try {
+            val arr = JSONArray()
+            lutProcessor.userLooks.forEach { look ->
+                look.userFile?.let { file ->
+                    arr.put(JSONObject().apply {
+                        put("id", look.id)
+                        put("label", look.label)
+                        put("file", file.absolutePath)
+                    })
+                }
+            }
+            lutPrefs.edit().putString("looks", arr.toString()).apply()
+        } catch (e: Exception) {
+            android.util.Log.w("MainActivity", "LUT registry save failed", e)
+        }
     }
 
     private fun selectLook(id: String) {
@@ -565,7 +731,7 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
             renderer.setLut(cached)
             return
         }
-        val look = lutProcessor.looks.firstOrNull { it.id == id } ?: return
+        val look = lutProcessor.findLook(id) ?: return
         Thread {
             try {
                 val packed = lutProcessor.pack(look)
