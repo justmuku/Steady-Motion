@@ -357,7 +357,13 @@ class GlRenderer(
             GLES20.glUseProgram(pass2Program)
             applyPass2Uniforms(fboA.textureId)
             q.draw(pass2Program, mvpMatrix, GlQuad.IDENTITY)
-            core.setPresentationTime(enc, st.timestamp)
+            // Deterministic PTS: frame N of the recording gets exactly
+            // N / fps seconds. SurfaceTexture HAL timestamps have proven
+            // unreliable as a duration base on some devices (units/base
+            // mismatches produced absurd MP4 durations), and frame-count
+            // spacing is what Grafika uses as well.
+            core.setPresentationTime(enc, videoPtsBaseNs + videoFramesFed * 1_000_000_000L / fpsTarget)
+            videoFramesFed++
             core.swapBuffers(enc)
             core.makeCurrent(disp)
         }
@@ -436,9 +442,13 @@ class GlRenderer(
      * [onReady] reports false if the EGL encoder surface could not be created,
      * so the caller can abort the recording cleanly instead of hanging.
      */
-    fun attachEncoder(surface: Surface, onReady: (Boolean) -> Unit = {}) {
+    fun attachEncoder(surface: Surface, fps: Int, onReady: (Boolean) -> Unit = {}) {
         glHandler.post {
             val core = eglCore
+            // Fresh timeline for every recording.
+            videoFramesFed = 0L
+            videoPtsBaseNs = System.nanoTime()
+            fpsTarget = fps.coerceAtLeast(1)
             encoderSurface = try {
                 core?.createWindowSurface(surface)
             } catch (e: Exception) {
@@ -548,6 +558,11 @@ class GlRenderer(
             glThread.quitSafely()
         }
     }
+
+    // Recording timeline (GL thread only).
+    private var videoFramesFed = 0L
+    private var videoPtsBaseNs = 0L
+    private var fpsTarget = 30
 
     companion object {
         private const val TAG = "GlRenderer"

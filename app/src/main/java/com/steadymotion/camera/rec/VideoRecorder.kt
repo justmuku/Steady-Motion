@@ -345,7 +345,7 @@ class VideoRecorder(
         }
 
         private fun runInner() {
-            val sampleRate = 48_000
+            val sampleRate = SAMPLE_RATE
             val minBuf = AudioRecord.getMinBufferSize(
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
             )
@@ -409,6 +409,7 @@ class VideoRecorder(
             var eosQueued = false
             var eosDone = false
             var emptyReads = 0
+            var samplesWritten = 0L
 
             while (!eosDone) {
                 if (!eosQueued) {
@@ -418,7 +419,8 @@ class VideoRecorder(
                         buf.clear()
                         if (done) {
                             codec.queueInputBuffer(
-                                inIndex, 0, 0, System.nanoTime() / 1000,
+                                inIndex, 0, 0,
+                                samplesWritten * 1_000_000L / SAMPLE_RATE,
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM
                             )
                             eosQueued = true
@@ -427,9 +429,14 @@ class VideoRecorder(
                             if (n > 0) {
                                 emptyReads = 0
                                 buf.put(toBytes(chunk, n))
+                                // PTS from the sample count: exactly
+                                // samplesWritten / 48kHz seconds, on the
+                                // same zero-based timeline as the video.
                                 codec.queueInputBuffer(
-                                    inIndex, 0, n * 2, System.nanoTime() / 1000, 0
+                                    inIndex, 0, n * 2,
+                                    samplesWritten * 1_000_000L / SAMPLE_RATE, 0
                                 )
+                                samplesWritten += n
                             } else if (++emptyReads > 150) {
                                 // Mic silent or grabbed by another app (~3 s):
                                 // give up audio so the muxer can go video-only.
@@ -485,5 +492,6 @@ class VideoRecorder(
     companion object {
         private const val TAG = "VideoRecorder"
         private const val MUXER_TIMEOUT_NS = 5_000_000_000L // 5 s
+        private const val SAMPLE_RATE = 48_000
     }
 }
