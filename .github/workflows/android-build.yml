@@ -66,6 +66,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read app version
+        id: ver
+        run: |
+          V=$(grep -E 'versionName = "' app/build.gradle.kts | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          if [ -z "$V" ]; then echo "::error::versionName not found"; exit 1; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$V"
+
       - name: Download built APK
         uses: actions/download-artifact@v4
         with:
@@ -75,38 +83,43 @@ jobs:
       - name: Rename APK asset
         run: |
           mkdir -p out
-          cp apk/*.apk out/SteadyMotion-v1.0.0-release.apk
+          cp apk/*.apk "out/SteadyMotion-v${{ steps.ver.outputs.version }}-release.apk"
           ls -la out/
 
-      - name: Create or update release v1.0.0
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          NOTES="Steady Motion v1.0.0 — aplikasi kamera foto & video dengan stabilisasi
+          TAG="v$VERSION"
+          ASSET="out/SteadyMotion-v$VERSION-release.apk"
+          NOTES="Steady Motion v$VERSION — aplikasi kamera foto & video dengan stabilisasi
           OIS + gyro-EIS + Steady digital, 13 filter/LUT GPU, dioptimalkan untuk iQOO Z10.
 
           ## Instalasi
-          1. Unduh 'SteadyMotion-v1.0.0-release.apk' di bawah.
+          1. Unduh 'SteadyMotion-v$VERSION-release.apk' di bawah.
           2. Buka file → izinkan instalasi dari sumber tidak dikenal → install.
+          3. Versi 1.0.1 memperbaiki: crash saat aplikasi dibuka, preview hitam
+             (shader #extension), skala preview, dan tata letak UI.
 
           Author: justmuku (https://github.com/justmuku)."
           OUT=$(mktemp)
-          if gh release view v1.0.0 >"$OUT" 2>&1; then
-            echo "Release v1.0.0 exists; replacing asset."
-            if ! gh release upload v1.0.0 out/SteadyMotion-v1.0.0-release.apk --clobber >"$OUT" 2>&1; then
+          if gh release view "$TAG" >"$OUT" 2>&1; then
+            echo "Release $TAG exists; replacing asset."
+            if ! gh release upload "$TAG" "$ASSET" --clobber >"$OUT" 2>&1; then
               echo "::error::upload failed: $(tail -c 300 "$OUT" | tr '\n' ' ')"
               exit 1
             fi
           else
-            echo "Creating release v1.0.0."
-            if ! gh release create v1.0.0 out/SteadyMotion-v1.0.0-release.apk \
+            echo "Creating release $TAG."
+            if ! gh release create "$TAG" "$ASSET" \
               --target main \
-              --title "Steady Motion v1.0.0" \
+              --title "Steady Motion v$VERSION" \
               --latest \
               --notes "$NOTES" >"$OUT" 2>&1; then
               echo "::error::create failed: $(tail -c 300 "$OUT" | tr '\n' ' ')"
               exit 1
             fi
           fi
-          gh release view v1.0.0 --json tagName,assets --jq '{tag: .tagName, assets: [.assets[].name]}'
+          gh release view "$TAG" --json tagName,assets --jq '{tag: .tagName, assets: [.assets[].name]}'

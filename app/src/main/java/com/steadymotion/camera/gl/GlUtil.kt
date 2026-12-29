@@ -197,7 +197,11 @@ class EglCore {
         check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "No EGL display" }
         val version = IntArray(2)
         check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "EGL init failed" }
-        val attribs = intArrayOf(
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val num = IntArray(1)
+
+        // Preferred: recordable (MediaCodec-compatible) + pbuffer support.
+        val preferred = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
@@ -207,16 +211,33 @@ class EglCore {
             EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
             EGL14.EGL_NONE
         )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val num = IntArray(1)
-        check(
-            EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, configs.size, num, 0) && num[0] > 0
-        ) { "No suitable EGL config" }
+        // Fallback 1: drop pbuffer; Fallback 2: drop the recordable flag too
+        // (encoder recording degrades, but preview keeps working).
+        val fallback = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_NONE
+        )
+        val found = pickConfig(preferred, configs, num) || pickConfig(fallback, configs, num)
+        check(found) { "No suitable EGL config" }
         eglConfig = configs[0]
 
         val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
         eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
         check(eglContext != EGL14.EGL_NO_CONTEXT) { "EGL context create failed" }
+    }
+
+    private fun pickConfig(
+        attribs: IntArray,
+        configs: Array<EGLConfig?>,
+        num: IntArray
+    ): Boolean {
+        return EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, configs.size, num, 0) &&
+            num[0] > 0
     }
 
     fun createWindowSurface(surface: Any): EGLSurface {

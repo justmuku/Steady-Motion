@@ -38,6 +38,9 @@ class GlRenderer(
     interface Listener {
         /** Camera-consumable SurfaceTexture ready (called on GL thread). */
         fun onCameraTextureReady(texture: SurfaceTexture)
+
+        /** GL initialisation failed; the app stays up but preview is dead. */
+        fun onGlInitFailed(message: String)
     }
 
     var listener: Listener? = null
@@ -134,6 +137,7 @@ class GlRenderer(
                 displaySurface = null
                 eglCore?.release()
                 eglCore = null
+                listener?.onGlInitFailed(e.message ?: e.javaClass.simpleName)
             }
         }
     }
@@ -220,19 +224,26 @@ class GlRenderer(
         q.draw(pass1Program, mvpMatrix, stMatrix)
         fboA.unbind()
 
-        // -------- pass 2a: FBO -> screen (aspect fill) --------
+        // -------- pass 2a: FBO -> screen (aspect-cover, no letterbox) --------
         core.makeCurrent(disp)
         val viewW = core.surfaceWidth(disp)
         val viewH = core.surfaceHeight(disp)
         GLES20.glViewport(0, 0, viewW, viewH)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val fill = maxOf(
-            if (fboW > 0) viewW.toFloat() / fboW else 1f,
-            if (fboH > 0) viewH.toFloat() / fboH else 1f
+        // Non-uniform "cover": image drawn at (sx*viewW) x (sy*viewH) pixels,
+        // aspect preserved, overflow cropped. Pick the smaller scale of each
+        // axis (>= 1) so the frame always fills the whole view.
+        val sx = maxOf(
+            1f,
+            (fboW.toFloat() / fboH) * (viewH.toFloat() / viewW)
+        )
+        val sy = maxOf(
+            1f,
+            (viewW.toFloat() / viewH) * (fboH.toFloat() / fboW)
         )
         Matrix.setIdentityM(mvpMatrix, 0)
-        Matrix.scaleM(mvpMatrix, 0, 1f / fill, 1f / fill, 1f)
+        Matrix.scaleM(mvpMatrix, 0, sx, sy, 1f)
         GLES20.glUseProgram(pass2Program)
         applyPass2Uniforms(fboA.textureId)
         q.draw(pass2Program, mvpMatrix, GlQuad.IDENTITY)
@@ -246,14 +257,20 @@ class GlRenderer(
             val encH = core.surfaceHeight(enc)
             GLES20.glViewport(0, 0, encW, encH)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            val eFill = maxOf(
-                if (fboW > 0) encW.toFloat() / fboW else 1f,
-                if (fboH > 0) encH.toFloat() / fboH else 1f
+            // Same cover math as the screen pass; the encoder surface shares
+            // the FBO aspect in practice, so this normally resolves to 1:1.
+            val esx = maxOf(
+                1f,
+                (fboW.toFloat() / fboH) * (encH.toFloat() / encW)
+            )
+            val esy = maxOf(
+                1f,
+                (encW.toFloat() / encH) * (fboH.toFloat() / fboW)
             )
             Matrix.setIdentityM(mvpMatrix, 0)
             // Undo the preview mirroring so saved videos look un-mirrored.
             val emx = if (mirror) -1f else 1f
-            Matrix.scaleM(mvpMatrix, 0, emx / eFill, 1f / eFill, 1f)
+            Matrix.scaleM(mvpMatrix, 0, emx * esx, esy, 1f)
             GLES20.glUseProgram(pass2Program)
             applyPass2Uniforms(fboA.textureId)
             q.draw(pass2Program, mvpMatrix, GlQuad.IDENTITY)
