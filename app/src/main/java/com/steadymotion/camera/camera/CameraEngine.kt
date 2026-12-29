@@ -1,0 +1,636 @@
+package com.steadymotion.camera.camera
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.media.ImageReader
+import android.net.Uri
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import com.steadymotion.camera.gl.GlRenderer
+import com.steadymotion.camera.media.ImageSaver
+import com.steadymotion.camera.media.YuvToRgbConverter
+import com.steadymotion.camera.rec.VideoRecorder
+import java.util.concurrent.Executors
+
+/**
+ * Camera2 controller. One preview SurfaceTexture stream (shared by preview,
+ * and by the video encoder through the GL pipeline), one full-res YUV stream
+ * for photos, and a MediaCodec input surface wired in while recording.
+ * All camera operations run on a dedicated handler thread; callbacks are
+ * delivered on the main thread.
+ */
+class CameraEngine(
+    private val context: Context,
+    private val renderer: GlRenderer
+) {
+
+    enum class Mode { PHOTO, VIDEO }
+    enum class FlashMode { OFF, AUTO, ON }
+    enum class Lens { BACK, FRONT }
+
+    /** Portrait encoder dimensions; camera stream picks the matching 16:9 size. */
+    enum class Quality(
+        val encW: Int,
+        val encH: Int,
+        val fps: Int,
+        val bitrate: Int,
+        val label: String
+    ) {
+        HD_30(1080, 1920, 30, 14_000_000, "1080p · 30fps"),
+        HD_60(1080, 1920, 60, 20_000_000, "1080p · 60fps"),
+        UHD_30(2160, 3840, 30, 45_000_000, "4K · 30fps")
+    }
+
+    interface Listener {
+        fun onCameraOpened(lens: Lens)
+        fun onCameraError(message: String)
+        fun onPhotoCaptureStarted()
+        fun onPhotoSaved(uri: Uri?)
+        fun onRecordStarted()
+        fun onRecordFinished(success: Boolean)
+    }
+
+    var listener: Listener? = null
+
+    // Current settings (main thread writes).
+    var mode = Mode.PHOTO
+        private set
+    var quality = Quality.HD_30
+        private set
+    var flash = FlashMode.OFF
+        private set
+    var steadyEnabled = true
+        private set
+    var micEnabled = true
+        private set
+    var lens = Lens.BACK
+        private set
+    var zoomRatio = 1f
+        private set
+
+    // Threads.
+    private val cameraThread = HandlerThread("CameraThread").apply { start() }
+    private val cameraHandler = Handler(cameraThread.looper)
+    private val photoExecutor = Executors.newSingleThreadExecutor()
+    private val photoThread = HandlerThread("PhotoThread").apply { start() }
+    private val photoHandler = Handler(photoThread.looper)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Camera objects (camera thread only).
+    private var cameraId: String? = null
+    private var characteristics: CameraCharacteristics? = null
+    private var sensorOrientation = 90
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    private var previewSurface: Surface? = null
+    private var recorder: VideoRecorder? = null
+
+    // Sizes.
+    private lateinit var previewSizes: Array<Size>       // SurfaceTexture-capable
+    private lateinit var photoSizes: Array<Size>         // YUV_420_888 4:3
+    private var photoSize = Size(4000, 3000)
+    private var fpsRanges: Array<Range<Int>> = arrayOf()
+
+    // Photo buffer reused between captures.
+    private var photoRgba: java.nio.ByteBuffer? = null
+    @Volatile
+    private var photoInFlight = false
+
+    @Volatile
+    private var recording = false
+
+    // ------------------------------------------------------------------ open
+
+    @SuppressLint("MissingPermission")
+    fun open(lens: Lens) {
+        cameraHandler.post {
+            this.lens = lens
+            try {
+                closeQuiet()
+                val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                val id = pickCamera(manager, lens)
+                if (id == null) {
+                    notifyError("Kamera tidak ditemukan")
+                    return@post
+                }
+                cameraId = id
+                val chars = manager.getCameraCharacteristics(id)
+                characteristics = chars
+                sensorOrientation =
+                    chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+
+                previewSizes = chars.get(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+                )!!.getOutputSizes(android.graphics.SurfaceTexture::class.java) ?: arrayOf()
+                val yuvSizes = chars.get(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+                )!!.getOutputSizes(android.graphics.ImageFormat.YUV_420_888) ?: arrayOf()
+
+                photoSizes = yuvSizes.filter { isAspect(it, 4f / 3f) }.toTypedArray()
+                photoSize = (photoSizes.maxByOrNull { it.width.toLong() * it.height }
+                    ?: yuvSizes.maxByOrNull { it.width.toLong() * it.height }
+                    ?: Size(4000, 3000))
+                fpsRanges = chars.get(
+                    CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+                ) ?: arrayOf()
+
+                val reader = ImageReader.newInstance(
+                    photoSize.width, photoSize.height,
+                    android.graphics.ImageFormat.YUV_420_888, 2
+                )
+                reader.setOnImageAvailableListener(onImageAvailable, photoHandler)
+                imageReader = reader
+                photoRgba = YuvToRgbConverter.allocateRgba(photoSize.width, photoSize.height)
+
+                manager.openCamera(id, deviceCallback, cameraHandler)
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "open failed", e)
+                notifyError("Gagal membuka kamera: ${e.message}")
+            }
+        }
+    }
+
+    private val deviceCallback = object : CameraDevice.StateCallback() {
+        override fun onOpened(camera: CameraDevice) {
+            device = camera
+            configureMode()
+            mainHandler.post { listener?.onCameraOpened(lens) }
+        }
+
+        override fun onDisconnected(camera: CameraDevice) {
+            camera.close()
+            if (device === camera) device = null
+            notifyError("Kamera terputus")
+        }
+
+        override fun onError(camera: CameraDevice, error: Int) {
+            camera.close()
+            if (device === camera) device = null
+            notifyError("Kamera error ($error)")
+        }
+    }
+
+    // ----------------------------------------------------------------- modes
+
+    /** Rebuilds the session for the current mode (photo stream vs video stream). */
+    fun setMode(mode: Mode) {
+        cameraHandler.post {
+            if (recording || device == null) return@post
+            this.mode = mode
+            configureMode()
+        }
+    }
+
+    fun setQuality(quality: Quality) {
+        cameraHandler.post {
+            if (recording || device == null) return@post
+            this.quality = quality
+            if (mode == Mode.VIDEO) configureMode()
+        }
+    }
+
+    fun setFlash(mode: FlashMode) {
+        cameraHandler.post {
+            this.flash = mode
+            applyRepeating()
+        }
+    }
+
+    fun setSteady(enabled: Boolean) {
+        cameraHandler.post {
+            this.steadyEnabled = enabled
+            applyRepeating()
+        }
+    }
+
+    fun setMic(enabled: Boolean) {
+        micEnabled = enabled
+    }
+
+    fun setZoomRatio(ratio: Float) {
+        cameraHandler.post {
+            val chars = characteristics ?: return@post
+            val max = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+            zoomRatio = ratio.coerceIn(1f, max)
+            applyRepeating()
+        }
+    }
+
+    // ------------------------------------------------------------- session
+
+    private fun configureMode() {
+        val camera = device ?: return
+        // The GL thread creates the camera SurfaceTexture asynchronously; wait
+        // for it so the first session always has a valid preview surface.
+        if (renderer.cameraSurfaceTexture() == null) {
+            cameraHandler.postDelayed({ configureMode() }, 50)
+            return
+        }
+        val size = if (mode == Mode.PHOTO) {
+            pickPhotoPreviewSize()
+        } else {
+            pickVideoStreamSize()
+        }
+        renderer.setStreamSize(sensorOrientation, size.width, size.height) {
+            cameraHandler.post {
+                val outputs = ArrayList<Surface>().apply {
+                    add(previewSurfaceOrThrow())
+                    imageReader?.let { add(it.surface) }
+                }
+                createSession(outputs)
+            }
+        }
+    }
+
+    private fun createSession(outputs: List<Surface>) {
+        val camera = device ?: return
+        session?.close()
+        session = null
+        try {
+            camera.createCaptureSession(
+                outputs,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        if (device !== camera) return
+                        session = s
+                        applyRepeating()
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        notifyError("Gagal menyiapkan kamera")
+                    }
+                },
+                cameraHandler
+            )
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "createCaptureSession failed", e)
+            notifyError("Gagal menyiapkan kamera")
+        }
+    }
+
+    private fun applyRepeating() {
+        val camera = device ?: return
+        val s = session ?: return
+        try {
+            val template = if (mode == Mode.VIDEO || recording) {
+                CameraDevice.TEMPLATE_RECORD
+            } else {
+                CameraDevice.TEMPLATE_PREVIEW
+            }
+            val builder = camera.createCaptureRequest(template)
+            builder.addTarget(previewSurfaceOrThrow())
+            if (recording) {
+                recorderInputSurface()?.let { builder.addTarget(it) }
+            }
+
+            // Focus / exposure.
+            builder.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
+            builder.set(
+                CaptureRequest.CONTROL_AE_MODE,
+                CameraMetadata.CONTROL_AE_MODE_ON
+            )
+
+            // FPS.
+            val fps = if (recording) quality.fps else 30
+            selectFpsRange(fps)?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+
+            // Hardware stabilisation rides alongside the digital Steady crop.
+            if (steadyEnabled && recording) {
+                val modes = characteristics?.get(
+                    CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
+                )
+                if (modes?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true) {
+                    builder.set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    )
+                }
+                val oisModes = characteristics?.get(
+                    CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
+                )
+                if (oisModes?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true) {
+                    builder.set(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
+            }
+
+            // Flash torch during preview/recording when hard-on.
+            if (flash == FlashMode.ON) {
+                builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+            }
+
+            applyZoom(builder)
+            s.setRepeatingRequest(builder.build(), null, cameraHandler)
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "applyRepeating failed", e)
+        }
+    }
+
+    private fun applyZoom(builder: CaptureRequest.Builder) {
+        if (zoomRatio <= 1f) return
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
+        } else {
+            val chars = characteristics ?: return
+            val array = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+            val max = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+            val cropW = (array.width() / zoomRatio).toInt()
+            val cropH = (array.height() / zoomRatio).toInt()
+            val left = array.left + (array.width() - cropW) / 2
+            val top = array.top + (array.height() - cropH) / 2
+            builder.set(
+                CaptureRequest.SCALER_CROP_REGION,
+                android.graphics.Rect(left, top, left + cropW, top + cropH)
+            )
+            @Suppress("UNUSED_EXPRESSION") max
+        }
+    }
+
+    // ---------------------------------------------------------------- photos
+
+    fun takePhoto() {
+        cameraHandler.post {
+            val camera = device ?: return@post
+            val reader = imageReader ?: return@post
+            if (recording || photoInFlight || mode != Mode.PHOTO) return@post
+            if (reader.maxImages == 0) return@post
+            photoInFlight = true
+            mainHandler.post { listener?.onPhotoCaptureStarted() }
+            try {
+                val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                builder.addTarget(reader.surface)
+                builder.set(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                )
+                when (flash) {
+                    FlashMode.OFF -> builder.set(
+                        CaptureRequest.CONTROL_AE_MODE,
+                        CameraMetadata.CONTROL_AE_MODE_ON
+                    )
+                    FlashMode.AUTO -> builder.set(
+                        CaptureRequest.CONTROL_AE_MODE,
+                        CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+                    )
+                    FlashMode.ON -> builder.set(
+                        CaptureRequest.CONTROL_AE_MODE,
+                        CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                    )
+                }
+                builder.set(
+                    CaptureRequest.EDGE_MODE,
+                    CameraMetadata.EDGE_MODE_HIGH_QUALITY
+                )
+                builder.set(
+                    CaptureRequest.NOISE_REDUCTION_MODE,
+                    CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                )
+                applyZoom(builder)
+                session?.capture(builder.build(), null, cameraHandler)
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "takePhoto failed", e)
+                photoInFlight = false
+                mainHandler.post { listener?.onPhotoSaved(null) }
+            }
+        }
+    }
+
+    private val onImageAvailable = ImageReader.OnImageAvailableListener { reader ->
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: IllegalStateException) {
+            null
+        } ?: return@OnImageAvailableListener
+        val w = image.width
+        val h = image.height
+        val rgba = photoRgba ?: run {
+            image.close()
+            return@OnImageAvailableListener
+        }
+
+        photoExecutor.execute {
+            try {
+                YuvToRgbConverter.convert(image, rgba)
+            } finally {
+                image.close()
+            }
+            renderer.renderPhoto(rgba, w, h) { out ->
+                // GL thread; hand the finished pixels to the save executor.
+                photoExecutor.execute {
+                    val exif = when (sensorOrientation) {
+                        90 -> 6
+                        270 -> 8
+                        else -> 1
+                    }
+                    val uriStr = ImageSaver.savePhoto(
+                        context.applicationContext, out, w, h, exif
+                    )
+                    val uri = uriStr?.let { Uri.parse(it) }
+                    photoInFlight = false
+                    mainHandler.post { listener?.onPhotoSaved(uri) }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- record
+
+    fun startRecording() {
+        cameraHandler.post {
+            val camera = device ?: return@post
+            if (recording || photoInFlight) return@post
+
+            val stream = pickVideoStreamSize()
+            val encW = quality.encW
+            val encH = quality.encH
+            val path = ImageSaver.newVideoPath(context)
+            val rec = VideoRecorder(
+                encW, encH, quality.fps, quality.bitrate, micEnabled, path
+            )
+            val inputSurface = try {
+                rec.prepare()
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "encoder prepare failed", e)
+                notifyError("Encoder video gagal disiapkan")
+                return@post
+            }
+            recorder = rec
+            recordingSurfaceRef = inputSurface
+            recording = true
+
+            val outputs = ArrayList<Surface>().apply {
+                add(previewSurfaceOrThrow())
+                add(inputSurface)
+            }
+            // Resize the shared SurfaceTexture first, then rebuild the session
+            // with the encoder surface, then start the pipeline feed.
+            renderer.setStreamSize(sensorOrientation, stream.width, stream.height) {
+                cameraHandler.post {
+                    createSession(outputs)
+                    renderer.attachEncoder(inputSurface)
+                    rec.start(object : VideoRecorder.Listener {
+                        override fun onRecordStarted() {
+                            mainHandler.post { listener?.onRecordStarted() }
+                        }
+
+                        override fun onRecordFinished(success: Boolean) {
+                            val published = ImageSaver.publishVideo(
+                                context.applicationContext, path
+                            )
+                            val uri = if (success) Uri.parse(published ?: path) else null
+                            mainHandler.post {
+                                listener?.onRecordFinished(success && uri != null)
+                            }
+                            // Restore the photo-mode session.
+                            cameraHandler.post {
+                                recording = false
+                                configureMode()
+                            }
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    fun stopRecording() {
+        cameraHandler.post {
+            if (!recording) return@post
+            val rec = recorder ?: return@post
+            recording = false
+            renderer.detachEncoder {
+                // GL thread; final frame already swapped. Finalise on a worker.
+                Thread {
+                    rec.stop() // joins the drain thread
+                }.start()
+            }
+        }
+    }
+
+    private fun recorderInputSurface(): Surface? = recordingSurfaceRef
+
+    private var recordingSurfaceRef: Surface? = null
+
+    // --------------------------------------------------------------- switch
+
+    fun switchLens(lens: Lens) {
+        open(lens)
+    }
+
+    // ---------------------------------------------------------------- close
+
+    fun close() {
+        cameraHandler.post {
+            closeQuiet()
+        }
+    }
+
+    private fun closeQuiet() {
+        try {
+            session?.close()
+        } catch (_: Exception) {
+        }
+        session = null
+        try {
+            device?.close()
+        } catch (_: Exception) {
+        }
+        device = null
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        imageReader = null
+        recorderInputSurfaceCleanup()
+    }
+
+    private fun recorderInputSurfaceCleanup() {
+        recordingSurfaceRef = null
+        recorder?.let { rec ->
+            // Finalise any in-flight recording without blocking the camera thread.
+            Thread { rec.stop() }.start()
+        }
+        recorder = null
+    }
+
+    // ----------------------------------------------------------------- sizes
+
+    private fun previewSurfaceOrThrow(): Surface {
+        if (previewSurface == null) {
+            val st = renderer.cameraSurfaceTexture()
+                ?: throw IllegalStateException("GL texture not ready")
+            previewSurface = Surface(st)
+        }
+        return previewSurface!!
+    }
+
+    private fun isAspect(size: Size, aspect: Float, tol: Float = 0.05f): Boolean {
+        val a = size.width.toFloat() / size.height
+        return Math.abs(a - aspect) / aspect < tol
+    }
+
+    /** Largest 4:3 stream that keeps preview rendering cheap (~1080p class). */
+    private fun pickPhotoPreviewSize(): Size {
+        val candidates = previewSizes.filter { isAspect(it, 4f / 3f) && it.width <= 2560 }
+        return candidates.maxByOrNull { it.width.toLong() * it.height } ?: previewSizes.maxByOrNull {
+            it.width.toLong() * it.height
+        } ?: Size(1920, 1440)
+    }
+
+    /** 16:9 stream matching the video quality (falls back gracefully). */
+    private fun pickVideoStreamSize(): Size {
+        val targetW = quality.encH // landscape long side of the encoder size
+        val targetH = quality.encW
+        val exact = previewSizes.filter {
+            it.width == targetW && it.height == targetH
+        }
+        if (exact.isNotEmpty()) return exact[0]
+        val candidates = previewSizes.filter { isAspect(it, 16f / 9f) && it.width <= targetW }
+        return candidates.maxByOrNull { it.width.toLong() * it.height }
+            ?: previewSizes.filter { isAspect(it, 16f / 9f) }.maxByOrNull { it.width.toLong() * it.height }
+            ?: previewSizes.minByOrNull { it.width.toLong() * it.height }
+            ?: Size(1920, 1080)
+    }
+
+    private fun selectFpsRange(fps: Int): Range<Int>? {
+        if (fpsRanges.isEmpty()) return null
+        fpsRanges.firstOrNull { it.upper == fps && it.lower == fps }?.let { return it }
+        fpsRanges.firstOrNull { it.upper == fps }?.let { return it }
+        return fpsRanges.firstOrNull { it.lower <= fps && fps <= it.upper } ?: fpsRanges[0]
+    }
+
+    private fun pickCamera(manager: CameraManager, lens: Lens): String? {
+        return manager.cameraIdList.firstOrNull { id ->
+            val facing = manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.LENS_FACING)
+            when (lens) {
+                Lens.BACK -> facing == CameraCharacteristics.LENS_FACING_BACK
+                Lens.FRONT -> facing == CameraCharacteristics.LENS_FACING_FRONT
+            }
+        } ?: manager.cameraIdList.firstOrNull()
+    }
+
+    private fun notifyError(message: String) {
+        mainHandler.post { listener?.onCameraError(message) }
+    }
+
+    companion object {
+        private const val TAG = "CameraEngine"
+    }
+}

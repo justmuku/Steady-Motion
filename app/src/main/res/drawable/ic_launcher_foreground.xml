@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.5"
+        android:scaleY="0.5"
+        android:translateX="27"
+        android:translateY="27">
+        <!-- Stabilisation ring -->
+        <path
+            android:fillColor="#FFFF8A3C"
+            android:pathData="M54,12a42,42 0 1,1 0,84a42,42 0 1,1 0,-84zM54,22a32,32 0 1,0 0,64a32,32 0 1,0 0,-64z" />
+        <!-- Horizon -->
+        <path
+            android:fillColor="#FFEEEEEE"
+            android:pathData="M16,50h76v8h-76z" />
+        <!-- Bubble -->
+        <path
+            android:fillColor="#FFEEEEEE"
+            android:pathData="M44,30a10,10 0 1,1 20,0a10,10 0 1,1 -20,0z" />
+    </group>
+</vector>
