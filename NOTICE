@@ -1,0 +1,16 @@
+Steady Motion
+Copyright 2026 justmuku
+
+This product includes software developed as part of the PhotonCamera project
+(https://github.com/bjzhou/PhotonCamera), used and modified under the
+Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
+Derived / adapted portions:
+  * app/src/main/java/com/steadymotion/camera/rec/VideoRecorder.kt
+      - Explicit SDR video colour metadata (BT.709 / SDR_VIDEO / LIMITED)
+        adapted from video/VideoEncoderColorConfig.kt.
+  * app/src/main/java/com/steadymotion/camera/gl/LutProcessor.kt
+      - .cube DOMAIN_MIN/DOMAIN_MAX normalisation approach adapted from
+        lut/CubeLutParser.kt.
+
+All other portions are original work by the Steady Motion authors.

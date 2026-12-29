@@ -85,3 +85,20 @@ tools/gen_luts.py                # generator LUT (Python murni)
 
 - **[justmuku](https://github.com/justmuku)** — pemilik proyek, ide & dokumentasi (author seluruh commit di repo ini).
 
+## Kredit & Roadmap (referensi [PhotonCamera](https://github.com/bjzhou/PhotonCamera))
+
+Portions adapted from [PhotonCamera](https://github.com/bjzhou/PhotonCamera)
+(Apache License 2.0): video colour metadata (BT.709/SDR) dan normalisasi
+DOMAIN pada parser .cube. Lihat berkas [NOTICE](NOTICE).
+
+Roadmap overhaul bertahap mengadopsi ide/teknik dari PhotonCamera:
+1. ~~Metadata warna video eksplisit~~ ✅ v1.1.0
+2. ~~Import LUT .cube milik pengguna~~ ✅ v1.1.0
+3. Import LUT `.png` (grid half/full) dan `.xmp` profile
+4. Panel penyesuaian warna pro (exposure/contrast/highlights/shadows/temperature)
+5. Burst mode + multi-frame denoise
+6. Native EIS (mesin `mgc_eis_reconstruction` PhotonCamera) sebagai pengganti
+   filter komplementer digital — butuh build NDK & integrasi YUV frame feed
+7. Motion Photo (multi-vendor) & Phantom mode
+
+
