@@ -495,11 +495,18 @@ class CameraEngine(
                 }
                 builder.set(
                     CaptureRequest.EDGE_MODE,
-                    CameraMetadata.EDGE_MODE_HIGH_QUALITY
+                    CameraMetadata.EDGE_MODE_FAST
                 )
                 builder.set(
                     CaptureRequest.NOISE_REDUCTION_MODE,
-                    CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    CameraMetadata.NOISE_REDUCTION_MODE_FAST
+                )
+                // Match the preview's colour pipeline explicitly; the
+                // HIGH_QUALITY variants route through a darker, slower ISP
+                // profile that made stills look dimmer than the preview.
+                builder.set(
+                    CaptureRequest.CONTROL_AWB_MODE,
+                    CameraMetadata.CONTROL_AWB_MODE_AUTO
                 )
                 applyZoom(builder)
                 session?.capture(builder.build(), null, cameraHandler)
@@ -588,7 +595,7 @@ class CameraEngine(
                     // Re-sync the repeating request (video template: fps,
                     // hardware stabilisation) without rebuilding the session.
                     applyRepeating()
-                    renderer.attachEncoder(inputSurface) { ok ->
+                    renderer.attachEncoder(inputSurface, quality.fps) { ok ->
                         cameraHandler.post {
                             if (!ok) {
                                 // Encoder surface unusable: abort cleanly
