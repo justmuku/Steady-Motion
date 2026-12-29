@@ -236,6 +236,8 @@ class CameraEngine(
             val array = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
 
             // 1) Undo the cover-fit + Steady crop: view point -> upright frame point.
+            val (uprightWidth, uprightHeight) = renderer.uprightSize().let { it[0] to it[1] }
+            val mirror = renderer.isMirroring()
             val ux = ((nx - 0.5f) * uprightWidth / cropScale + uprightWidth / 2f)
                 .coerceIn(0f, uprightWidth.toFloat())
             val uy = ((ny - 0.5f) * uprightHeight / cropScale + uprightHeight / 2f)
