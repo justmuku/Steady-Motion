@@ -496,27 +496,44 @@ class CameraEngine(
             renderer.setStreamSize(sensorOrientation, stream.width, stream.height) {
                 cameraHandler.post {
                     createSession(outputs)
-                    renderer.attachEncoder(inputSurface)
-                    rec.start(object : VideoRecorder.Listener {
-                        override fun onRecordStarted() {
-                            mainHandler.post { listener?.onRecordStarted() }
-                        }
-
-                        override fun onRecordFinished(success: Boolean) {
-                            val published = ImageSaver.publishVideo(
-                                context.applicationContext, path
-                            )
-                            val uri = if (success) Uri.parse(published ?: path) else null
-                            mainHandler.post {
-                                listener?.onRecordFinished(success && uri != null)
-                            }
-                            // Restore the photo-mode session.
-                            cameraHandler.post {
+                    renderer.attachEncoder(inputSurface) { ok ->
+                        cameraHandler.post {
+                            if (!ok) {
+                                // Encoder surface unusable: abort cleanly
+                                // instead of hanging with a dead recording.
                                 recording = false
+                                recorder = null
+                                recordingSurfaceRef = null
+                                Thread { rec.cancel() }.start()
+                                notifyError("Perekaman tidak dapat dimulai")
+                                mainHandler.post { listener?.onRecordFinished(false) }
                                 configureMode()
+                                return@post
                             }
+                            rec.start(object : VideoRecorder.Listener {
+                                override fun onRecordStarted() {
+                                    mainHandler.post { listener?.onRecordStarted() }
+                                }
+
+                                override fun onRecordFinished(success: Boolean) {
+                                    val published = ImageSaver.publishVideo(
+                                        context.applicationContext, path
+                                    )
+                                    val uri = if (success) Uri.parse(published ?: path) else null
+                                    mainHandler.post {
+                                        listener?.onRecordFinished(success && uri != null)
+                                    }
+                                    // Restore the photo-mode session.
+                                    cameraHandler.post {
+                                        recording = false
+                                        recorder = null
+                                        recordingSurfaceRef = null
+                                        configureMode()
+                                    }
+                                }
+                            })
                         }
-                    })
+                    }
                 }
             }
         }
