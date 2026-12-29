@@ -384,9 +384,9 @@ class CameraEngine(
             }
             val builder = camera.createCaptureRequest(template)
             builder.addTarget(previewSurfaceOrThrow())
-            if (recording) {
-                recorderInputSurface()?.let { builder.addTarget(it) }
-            }
+            // The encoder surface is intentionally NOT a camera target: GL is
+            // the single producer (Grafika pattern). Two producers on one
+            // BufferQueue (camera HAL + EGL) conflict and starve the encoder.
 
             // Focus / exposure.
             builder.set(
@@ -580,69 +580,52 @@ class CameraEngine(
             recordingSurfaceRef = inputSurface
             recording = true
 
-            val outputs = ArrayList<Surface>().apply {
-                add(previewSurfaceOrThrow())
-                add(inputSurface)
-            }
-            // Resize the shared SurfaceTexture first, then rebuild the session
-            // with the encoder surface. The encoder is started ONLY after the
-            // session reports onConfigured (with the repeating request already
-            // running), so the encoder can never starve on frames.
+            // Single-output session stays untouched (camera keeps feeding the
+            // shared SurfaceTexture); GL broadcast is what feeds the encoder.
+            // Only the SurfaceTexture buffer size moves to the video size.
             renderer.setStreamSize(sensorOrientation, stream.width, stream.height) {
                 cameraHandler.post {
-                    createSession(
-                        outputs,
-                        onConfigured = {
-                            renderer.attachEncoder(inputSurface) { ok ->
-                                cameraHandler.post {
-                                    if (!ok) {
-                                        // Encoder surface unusable: abort cleanly
-                                        // instead of hanging with a dead recording.
+                    // Re-sync the repeating request (video template: fps,
+                    // hardware stabilisation) without rebuilding the session.
+                    applyRepeating()
+                    renderer.attachEncoder(inputSurface) { ok ->
+                        cameraHandler.post {
+                            if (!ok) {
+                                // Encoder surface unusable: abort cleanly
+                                // instead of hanging with a dead recording.
+                                recording = false
+                                recorder = null
+                                recordingSurfaceRef = null
+                                Thread { rec.cancel() }.start()
+                                notifyError("Perekaman tidak dapat dimulai")
+                                mainHandler.post { listener?.onRecordFinished(false) }
+                                configureMode()
+                                return@post
+                            }
+                            rec.start(object : VideoRecorder.Listener {
+                                override fun onRecordStarted() {
+                                    mainHandler.post { listener?.onRecordStarted() }
+                                }
+
+                                override fun onRecordFinished(success: Boolean) {
+                                    val published = ImageSaver.publishVideo(
+                                        context.applicationContext, path
+                                    )
+                                    val uri = if (success) Uri.parse(published ?: path) else null
+                                    mainHandler.post {
+                                        listener?.onRecordFinished(success && uri != null)
+                                    }
+                                    // Restore the photo-mode session.
+                                    cameraHandler.post {
                                         recording = false
                                         recorder = null
                                         recordingSurfaceRef = null
-                                        Thread { rec.cancel() }.start()
-                                        notifyError("Perekaman tidak dapat dimulai")
-                                        mainHandler.post { listener?.onRecordFinished(false) }
                                         configureMode()
-                                        return@post
                                     }
-                                    rec.start(object : VideoRecorder.Listener {
-                                        override fun onRecordStarted() {
-                                            mainHandler.post { listener?.onRecordStarted() }
-                                        }
-
-                                        override fun onRecordFinished(success: Boolean) {
-                                            val published = ImageSaver.publishVideo(
-                                                context.applicationContext, path
-                                            )
-                                            val uri = if (success) Uri.parse(published ?: path) else null
-                                            mainHandler.post {
-                                                listener?.onRecordFinished(success && uri != null)
-                                            }
-                                            // Restore the photo-mode session.
-                                            cameraHandler.post {
-                                                recording = false
-                                                recorder = null
-                                                recordingSurfaceRef = null
-                                                configureMode()
-                                            }
-                                        }
-                                    })
                                 }
-                            }
-                        },
-                        onConfigFailed = {
-                            // Session never came up: abort the prepared
-                            // recorder and restore the UI.
-                            recording = false
-                            recorder = null
-                            recordingSurfaceRef = null
-                            Thread { rec.cancel() }.start()
-                            mainHandler.post { listener?.onRecordFinished(false) }
-                            configureMode()
+                            })
                         }
-                    )
+                    }
                 }
             }
         }
