@@ -476,7 +476,7 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
             override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
                 jpegQualityPref = (value + 80).coerceIn(80, 100)
                 labelJpegQuality.text = jpegQualityPref.toString()
-                engine?.setJpegQuality(jpegQualityPref)
+                engine?.jpegQuality = jpegQualityPref
                 settingsPrefs.edit().putInt("jpeg_quality", jpegQualityPref).apply()
             }
 

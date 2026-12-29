@@ -77,6 +77,9 @@ class CameraEngine(
     /** JPEG encode quality for stills (Settings, 80..100). */
     @Volatile
     var jpegQuality = 95
+        set(value) {
+            field = value.coerceIn(80, 100)
+        }
     var lens = Lens.BACK
         private set
     var zoomRatio = 1f
@@ -225,10 +228,6 @@ class CameraEngine(
 
     fun setMic(enabled: Boolean) {
         micEnabled = enabled
-    }
-
-    fun setJpegQuality(quality: Int) {
-        jpegQuality = quality.coerceIn(80, 100)
     }
 
     /**
