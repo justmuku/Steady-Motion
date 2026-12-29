@@ -225,6 +225,12 @@ class GlRenderer(
     /** Current Steady crop factor (for tap-to-focus coordinate mapping). */
     fun cropScale(): Float = stabilizer.sample()[3]
 
+    /** [width, height] of the upright stream rendered into FBO A. */
+    fun uprightSize(): IntArray = intArrayOf(uprightWidth, uprightHeight)
+
+    /** True while pass 1 mirrors the preview (front camera). */
+    fun isMirroring(): Boolean = mirror
+
     /**
      * Called by CameraEngine when the stream size is known (portrait-swaps for
      * 90/270 mounts). Runs entirely on the GL thread and invokes [onDone]
