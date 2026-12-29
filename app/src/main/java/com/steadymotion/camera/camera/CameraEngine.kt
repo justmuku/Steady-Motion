@@ -73,6 +73,10 @@ class CameraEngine(
         private set
     var micEnabled = true
         private set
+
+    /** JPEG encode quality for stills (Settings, 80..100). */
+    @Volatile
+    var jpegQuality = 95
     var lens = Lens.BACK
         private set
     var zoomRatio = 1f
@@ -221,6 +225,10 @@ class CameraEngine(
 
     fun setMic(enabled: Boolean) {
         micEnabled = enabled
+    }
+
+    fun setJpegQuality(quality: Int) {
+        jpegQuality = quality.coerceIn(80, 100)
     }
 
     /**
@@ -501,9 +509,35 @@ class CameraEngine(
                     CaptureRequest.NOISE_REDUCTION_MODE,
                     CameraMetadata.NOISE_REDUCTION_MODE_FAST
                 )
-                // Match the preview's colour pipeline explicitly; the
-                // HIGH_QUALITY variants route through a darker, slower ISP
-                // profile that made stills look dimmer than the preview.
+                // WYSIWYG: pin every still-capture ISP block to the FAST
+                // profile the preview uses. TEMPLATE_STILL_CAPTURE defaults
+                // to HIGH_QUALITY variants on several HALs, which route the
+                // YUV still through a darker tone/shading pipeline than the
+                // live view (photo looked 2+ stops darker with a blue cast).
+                builder.set(
+                    CaptureRequest.CONTROL_CAPTURE_INTENT,
+                    CameraMetadata.CONTROL_CAPTURE_INTENT_PREVIEW
+                )
+                builder.set(
+                    CaptureRequest.TONEMAP_MODE,
+                    CameraMetadata.TONEMAP_MODE_FAST
+                )
+                builder.set(
+                    CaptureRequest.COLOR_CORRECTION_MODE,
+                    CameraMetadata.COLOR_CORRECTION_MODE_FAST
+                )
+                builder.set(
+                    CaptureRequest.SHADING_MODE,
+                    CameraMetadata.SHADING_MODE_FAST
+                )
+                builder.set(
+                    CaptureRequest.HOT_PIXEL_MODE,
+                    CameraMetadata.HOT_PIXEL_MODE_FAST
+                )
+                builder.set(
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                    CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST
+                )
                 builder.set(
                     CaptureRequest.CONTROL_AWB_MODE,
                     CameraMetadata.CONTROL_AWB_MODE_AUTO
@@ -552,7 +586,7 @@ class CameraEngine(
                         else -> 1
                     }
                     val uriStr = ImageSaver.savePhoto(
-                        context.applicationContext, out, w, h, exif
+                        context.applicationContext, out, w, h, exif, jpegQuality
                     )
                     val uri = uriStr?.let { Uri.parse(it) }
                     photoInFlight = false

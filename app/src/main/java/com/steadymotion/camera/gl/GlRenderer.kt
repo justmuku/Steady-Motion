@@ -80,6 +80,9 @@ class GlRenderer(
     @Volatile
     private var exposureEv = 0.0f
 
+    @Volatile
+    private var lutIntensity = 0.9f
+
     private val gamma = 1.0f
     private val contrast = 1.0f
     private val saturation = 1.0f
@@ -357,12 +360,12 @@ class GlRenderer(
             GLES20.glUseProgram(pass2Program)
             applyPass2Uniforms(fboA.textureId)
             q.draw(pass2Program, mvpMatrix, GlQuad.IDENTITY)
-            // Deterministic PTS: frame N of the recording gets exactly
-            // N / fps seconds. SurfaceTexture HAL timestamps have proven
-            // unreliable as a duration base on some devices (units/base
-            // mismatches produced absurd MP4 durations), and frame-count
-            // spacing is what Grafika uses as well.
-            core.setPresentationTime(enc, videoPtsBaseNs + videoFramesFed * 1_000_000_000L / fpsTarget)
+            // Deterministic, zero-based PTS: frame N lands at exactly
+            // N / fps seconds. Zero-based matters: the audio track is also
+            // zero-based, and MediaMuxer derives MP4 duration from the
+            // absolute PTS span - a huge uptime base inflated short clips
+            // into multi-hour durations.
+            core.setPresentationTime(enc, videoFramesFed * 1_000_000_000L / fpsTarget)
             videoFramesFed++
             core.swapBuffers(enc)
             core.makeCurrent(disp)
@@ -383,9 +386,7 @@ class GlRenderer(
         }
         GLES20.glUniform1i(GLES20.glGetUniformLocation(pass2Program, "sLut"), 1)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uLutEnabled"), if (lutEnabled) 1f else 0f)
-        // Slightly below full strength: the bundled looks are punchy and can
-        // clip highlights at 100%.
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uLutIntensity"), 0.9f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uLutIntensity"), lutIntensity)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uIso"), isoGain)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uGamma"), gamma)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pass2Program, "uContrast"), contrast)
@@ -406,6 +407,11 @@ class GlRenderer(
 
     fun setExposureCompensation(ev: Float) {
         exposureEv = ev.coerceIn(-2f, 2f)
+    }
+
+    /** Global LUT blend strength (0.1..1.0), adjustable from Settings. */
+    fun setLutIntensity(strength: Float) {
+        lutIntensity = strength.coerceIn(0.1f, 1f)
     }
 
     /** Uploads (or reuses) the packed LUT texture and activates the look. */
@@ -445,9 +451,8 @@ class GlRenderer(
     fun attachEncoder(surface: Surface, fps: Int, onReady: (Boolean) -> Unit = {}) {
         glHandler.post {
             val core = eglCore
-            // Fresh timeline for every recording.
+            // Fresh zero-based timeline for every recording.
             videoFramesFed = 0L
-            videoPtsBaseNs = System.nanoTime()
             fpsTarget = fps.coerceAtLeast(1)
             encoderSurface = try {
                 core?.createWindowSurface(surface)
@@ -561,7 +566,6 @@ class GlRenderer(
 
     // Recording timeline (GL thread only).
     private var videoFramesFed = 0L
-    private var videoPtsBaseNs = 0L
     private var fpsTarget = 30
 
     companion object {

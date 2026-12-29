@@ -21,6 +21,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.SeekBar
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
@@ -61,6 +62,18 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var focusRing: View
+    private lateinit var settingsPanel: View
+    private lateinit var chipSettings: TextView
+    private lateinit var seekLutIntensity: SeekBar
+    private lateinit var labelLutIntensity: TextView
+    private lateinit var seekJpegQuality: SeekBar
+    private lateinit var labelJpegQuality: TextView
+    private lateinit var btnSettingsClose: TextView
+
+    // Persisted settings.
+    private val settingsPrefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+    private var lutIntensityPref = 0.9f
+    private var jpegQualityPref = 95
 
     // Settings.
     private var isVideoMode = false
@@ -139,6 +152,8 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
         stabilizer = Stabilizer(90, steadyEnabled = true)
         lutProcessor = LutProcessor(this)
         restoreUserLuts()
+        lutIntensityPref = settingsPrefs.getFloat("lut_intensity", 0.9f)
+        jpegQualityPref = settingsPrefs.getInt("jpeg_quality", 95)
 
         buildFilterStrip()
 
@@ -175,6 +190,13 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
         modePhoto = findViewById(R.id.modePhoto)
         modeVideo = findViewById(R.id.modeVideo)
         focusRing = findViewById(R.id.focusRing)
+        settingsPanel = findViewById(R.id.settingsPanel)
+        chipSettings = findViewById(R.id.chipSettings)
+        seekLutIntensity = findViewById(R.id.seekLutIntensity)
+        labelLutIntensity = findViewById(R.id.labelLutIntensity)
+        seekJpegQuality = findViewById(R.id.seekJpegQuality)
+        labelJpegQuality = findViewById(R.id.labelJpegQuality)
+        btnSettingsClose = findViewById(R.id.btnSettingsClose)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -195,10 +217,12 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
 
         renderer = GlRenderer(this, previewView.holder, lutProcessor, stabilizer).also {
             it.listener = this
+            it.setLutIntensity(lutIntensityPref)
             it.start()
         }
 
         engine = CameraEngine(this, renderer!!).also { engine ->
+            engine.jpegQuality = jpegQualityPref
             engine.listener = object : CameraEngine.Listener {
                 override fun onCameraOpened(lens: CameraEngine.Lens) {
                     renderer?.setMirror(lens == CameraEngine.Lens.FRONT)
@@ -424,6 +448,41 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
                 else currentTextColorDefault()
             )
         }
+
+        // Settings panel.
+        chipSettings.setOnClickListener {
+            settingsPanel.visibility =
+                if (settingsPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        btnSettingsClose.setOnClickListener { settingsPanel.visibility = View.GONE }
+
+        seekLutIntensity.progress = ((lutIntensityPref - 0.1f) / 0.9f * 90f).toInt()
+        labelLutIntensity.text = "${(lutIntensityPref * 100).toInt()}%"
+        seekLutIntensity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                lutIntensityPref = 0.1f + value / 90f * 0.9f
+                labelLutIntensity.text = "${(lutIntensityPref * 100).toInt()}%"
+                renderer?.setLutIntensity(lutIntensityPref)
+                settingsPrefs.edit().putFloat("lut_intensity", lutIntensityPref).apply()
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+        })
+
+        seekJpegQuality.progress = jpegQualityPref - 80
+        labelJpegQuality.text = jpegQualityPref.toString()
+        seekJpegQuality.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                jpegQualityPref = (value + 80).coerceIn(80, 100)
+                labelJpegQuality.text = jpegQualityPref.toString()
+                engine?.setJpegQuality(jpegQualityPref)
+                settingsPrefs.edit().putInt("jpeg_quality", jpegQualityPref).apply()
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+        })
     }
 
     private fun currentTextColorDefault(): Int =
