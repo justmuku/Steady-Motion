@@ -140,7 +140,43 @@ class VideoRecorder(
 
     // ------------------------------------------------------------ video drain
 
+    /** An encoder failure must degrade the recording, never crash the app. */
     private fun drainVideo() {
+        try {
+            drainVideoInner()
+        } catch (e: Exception) {
+            Log.e(TAG, "video drain failed", e)
+            try {
+                audioThread?.stopAndJoin()
+            } catch (_: Exception) {
+            }
+            try {
+                if (muxerStarted) muxer?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                muxer?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                videoCodec?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                videoCodec?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                inputSurface?.release()
+            } catch (_: Exception) {
+            }
+            val file = File(outputPath)
+            if (!file.delete() && file.exists()) Log.w(TAG, "failed to remove partial recording")
+            listener?.onRecordFinished(false)
+        }
+    }
+
+    private fun drainVideoInner() {
         val codec = videoCodec ?: return
         val mux = muxer ?: return
         val bufferInfo = MediaCodec.BufferInfo()
@@ -227,6 +263,15 @@ class VideoRecorder(
         }
 
         private fun run() {
+            try {
+                runInner()
+            } catch (e: Exception) {
+                Log.w(TAG, "audio capture failed; continuing video-only", e)
+                audioUnavailable()
+            }
+        }
+
+        private fun runInner() {
             val sampleRate = 48_000
             val minBuf = AudioRecord.getMinBufferSize(
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT

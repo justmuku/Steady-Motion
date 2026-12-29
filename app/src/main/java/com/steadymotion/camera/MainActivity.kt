@@ -78,6 +78,10 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
         override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
     }
 
+    // Guards against double pipeline start (onCreate + onResume + permission
+    // callback can all race for it) and against stale surface callbacks.
+    private var pipelineStarted = false
+
     // Recording timer.
     private var recordStartMs = 0L
     private val recordTick = object : Runnable {
@@ -115,10 +119,13 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
 
         bindViews()
-        buildFilterStrip()
 
+        // Initialize dependencies BEFORE the UI strip reads lutProcessor.looks;
+        // building the strip first crashed with UninitializedPropertyAccessException.
         stabilizer = Stabilizer(90, steadyEnabled = true)
         lutProcessor = LutProcessor(this)
+
+        buildFilterStrip()
 
         val perms = mutableListOf(Manifest.permission.CAMERA)
         perms.add(Manifest.permission.RECORD_AUDIO)
@@ -167,7 +174,8 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
     }
 
     private fun createAndStartPipeline() {
-        if (renderer != null) return
+        if (pipelineStarted || renderer != null) return
+        pipelineStarted = true
 
         renderer = GlRenderer(this, previewView.holder, lutProcessor, stabilizer).also {
             it.listener = this
@@ -236,6 +244,9 @@ class MainActivity : AppCompatActivity(), GlRenderer.Listener {
         renderer = null
         engine = null
         isRecording = false
+        // Allow a clean restart when the app returns or the surface is recreated.
+        pipelineStarted = false
+        previewView.holder.removeCallback(surfaceReadyCallback)
     }
 
     override fun onResume() {

@@ -431,6 +431,12 @@ class CameraEngine(
                 image.close()
             }
             renderer.renderPhoto(rgba, w, h) { out ->
+                if (out == null) {
+                    // GL pipeline failed; reset capture state, notify failure.
+                    photoInFlight = false
+                    mainHandler.post { listener?.onPhotoSaved(null) }
+                    return@renderPhoto
+                }
                 // GL thread; hand the finished pixels to the save executor.
                 photoExecutor.execute {
                     val exif = when (sensorOrientation) {

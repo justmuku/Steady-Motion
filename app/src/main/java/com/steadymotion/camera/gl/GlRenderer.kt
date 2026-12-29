@@ -99,25 +99,42 @@ class GlRenderer(
 
     fun start() {
         glHandler.post {
-            eglCore = EglCore()
-            displaySurface = eglCore!!.createWindowSurface(surfaceHolder.surface)
-            eglCore!!.makeCurrent(displaySurface!!)
+            try {
+                eglCore = EglCore()
+                displaySurface = eglCore!!.createWindowSurface(surfaceHolder.surface)
+                eglCore!!.makeCurrent(displaySurface!!)
 
-            val vs = readRaw("vertex")
-            pass1Program = GlUtil.createProgram(vs, readRaw("passthrough_fragment"))
-            pass2Program = GlUtil.createProgram(vs, readRaw("lut_fragment"))
-            quad = GlQuad()
+                val vs = readRaw("vertex")
+                pass1Program = GlUtil.createProgram(vs, readRaw("passthrough_fragment"))
+                pass2Program = GlUtil.createProgram(vs, readRaw("lut_fragment"))
+                quad = GlQuad()
 
-            oesTexture = GlUtil.createOesTexture()
-            surfaceTexture = SurfaceTexture(oesTexture).apply {
-                setOnFrameAvailableListener(this@GlRenderer, glHandler)
+                oesTexture = GlUtil.createOesTexture()
+                surfaceTexture = SurfaceTexture(oesTexture).apply {
+                    setOnFrameAvailableListener(this@GlRenderer, glHandler)
+                }
+
+                GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+                GLES20.glDisable(GLES20.GL_CULL_FACE)
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+
+                listener?.onCameraTextureReady(surfaceTexture!!)
+            } catch (e: Exception) {
+                // Never let the GL thread die the whole process; release what
+                // was built so a later restart can start clean.
+                android.util.Log.e(TAG, "GL init failed", e)
+                try {
+                    surfaceTexture?.release()
+                } catch (_: Exception) {
+                }
+                surfaceTexture = null
+                GlUtil.deleteTexture(oesTexture)
+                oesTexture = 0
+                displaySurface?.let { eglCore?.releaseSurface(it) }
+                displaySurface = null
+                eglCore?.release()
+                eglCore = null
             }
-
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-            GLES20.glDisable(GLES20.GL_CULL_FACE)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-
-            listener?.onCameraTextureReady(surfaceTexture!!)
         }
     }
 
@@ -169,7 +186,16 @@ class GlRenderer(
 
     // --------------------------------------------------------------- render
 
+    /** A failure in any GL pass must never kill the process; skip the frame. */
     private fun renderFrame() {
+        try {
+            renderFrameInner()
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "render frame failed", e)
+        }
+    }
+
+    private fun renderFrameInner() {
         val st = surfaceTexture ?: return
         val core = eglCore ?: return
         val disp = displaySurface ?: return
@@ -306,7 +332,12 @@ class GlRenderer(
     fun attachEncoder(surface: Surface) {
         glHandler.post {
             val core = eglCore ?: return@post
-            encoderSurface = core.createWindowSurface(surface)
+            encoderSurface = try {
+                core.createWindowSurface(surface)
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "encoder EGL surface failed", e)
+                return@post
+            }
             feedingEncoder = true
         }
     }
@@ -327,33 +358,46 @@ class GlRenderer(
      * Renders an already-converted RGBA frame through the LUT pipeline at full
      * resolution and hands a bottom-up RGBA buffer to [onDone] on the GL thread.
      */
-    fun renderPhoto(rgba: ByteBuffer, width: Int, height: Int, onDone: (ByteBuffer) -> Unit) {
+    /**
+     * Renders an already-converted RGBA frame through the LUT pipeline at full
+     * resolution and hands an upright RGBA buffer to [onDone] on the GL thread.
+     * On any failure [onDone] is invoked with null so the caller can reset its
+     * capture state instead of hanging.
+     */
+    fun renderPhoto(rgba: ByteBuffer, width: Int, height: Int, onDone: (ByteBuffer?) -> Unit) {
         glHandler.post {
-            val q = quad ?: return@post
-            if (eglCore == null) return@post
+            var srcTex = 0
+            try {
+                val q = quad ?: return@post onDone(null)
+                if (eglCore == null) return@post onDone(null)
 
-            val srcTex = GlUtil.createTextureId()
-            GlUtil.uploadRgbaTexture(srcTex, width, height, rgba)
+                srcTex = GlUtil.createTextureId()
+                GlUtil.uploadRgbaTexture(srcTex, width, height, rgba)
 
-            val stab = stabilizer.sample()
-            fboCapture.bind(width, height)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            Matrix.setIdentityM(mvpMatrix, 0)
-            Matrix.translateM(mvpMatrix, 0, -stab[1], -stab[2], 0f)
-            val pmx = if (mirror) -1f else 1f
-            Matrix.scaleM(mvpMatrix, 0, pmx * stab[3], stab[3], 1f)
-            Matrix.rotateM(mvpMatrix, 0, stab[0], 0f, 0f, 1f)
+                val stab = stabilizer.sample()
+                fboCapture.bind(width, height)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                Matrix.setIdentityM(mvpMatrix, 0)
+                Matrix.translateM(mvpMatrix, 0, -stab[1], -stab[2], 0f)
+                val pmx = if (mirror) -1f else 1f
+                Matrix.scaleM(mvpMatrix, 0, pmx * stab[3], stab[3], 1f)
+                Matrix.rotateM(mvpMatrix, 0, stab[0], 0f, 0f, 1f)
 
-            GLES20.glUseProgram(pass2Program)
-            applyPass2Uniforms(srcTex)
-            q.draw(pass2Program, mvpMatrix, GlQuad.IDENTITY)
+                GLES20.glUseProgram(pass2Program)
+                applyPass2Uniforms(srcTex)
+                q.draw(pass2Program, mvpMatrix, GlQuad.IDENTITY)
 
-            val out = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
-            fboCapture.readPixels(out)
-            flipRows(out, width, height)
-            GlUtil.deleteTexture(srcTex)
-            fboCapture.unbind()
-            onDone(out)
+                val out = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+                fboCapture.readPixels(out)
+                flipRows(out, width, height)
+                onDone(out)
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "photo render failed", e)
+                onDone(null)
+            } finally {
+                if (srcTex != 0) GlUtil.deleteTexture(srcTex)
+                fboCapture.unbind()
+            }
         }
     }
 
@@ -395,5 +439,9 @@ class GlRenderer(
             eglCore = null
             glThread.quitSafely()
         }
+    }
+
+    companion object {
+        private const val TAG = "GlRenderer"
     }
 }
